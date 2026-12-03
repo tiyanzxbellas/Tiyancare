@@ -52,15 +52,27 @@ export const ImageWithFallback: React.FC<ImageWithFallbackProps> = ({
 
   const [attempt, setAttempt] = useState<number>(0);
   const [loaded, setLoaded] = useState<boolean>(false);
+  const [overlayVisible, setOverlayVisible] = useState<boolean>(true);
   const imgRef = useRef<HTMLImageElement | null>(null);
 
   useEffect(() => {
     setAttempt(0);
     setLoaded(false);
+    setOverlayVisible(true);
   }, [directSrc, requestWidth]);
 
   const currentSrc = attempt < sources.length ? sources[attempt] : '';
   const failed = !currentSrc;
+
+  // Fade the loading overlay out instead of removing it abruptly.
+  useEffect(() => {
+    if (!loaded) {
+      setOverlayVisible(true);
+      return;
+    }
+    const timer = setTimeout(() => setOverlayVisible(false), 320);
+    return () => clearTimeout(timer);
+  }, [loaded]);
 
   // Cached images can finish before React attaches `onLoad`.
   useEffect(() => {
@@ -101,7 +113,9 @@ export const ImageWithFallback: React.FC<ImageWithFallbackProps> = ({
           draggable={false}
           onLoad={() => setLoaded(true)}
           onError={handleError}
-          className={className}
+          className={`${className} transition-[opacity,filter] duration-500 ease-out ${
+            loaded ? 'opacity-100 blur-0' : 'opacity-90 blur-[2px]'
+          }`}
           {...(priority ? { fetchpriority: 'high' } : {})}
           {...props}
         />
@@ -109,8 +123,12 @@ export const ImageWithFallback: React.FC<ImageWithFallbackProps> = ({
 
       {/* Loading animation (shimmer wave + pulsing sparkle), always on top but
           pointer-events-none and auto-dismissed once the image is ready. */}
-      {!failed && !loaded && (
-        <div className="pointer-events-none absolute inset-0 z-10 overflow-hidden bg-dark-950/75">
+      {!failed && overlayVisible && (
+        <div
+          className={`pointer-events-none absolute inset-0 z-10 overflow-hidden bg-dark-950/75 transition-opacity duration-300 ease-out ${
+            loaded ? 'opacity-0' : 'opacity-100'
+          }`}
+        >
           <div className="absolute inset-0 overflow-hidden">
             <div className="absolute inset-y-0 -left-full w-[200%] bg-gradient-to-r from-transparent via-brand-rose/25 to-transparent animate-shimmer-wave" />
           </div>
