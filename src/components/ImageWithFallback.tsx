@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Film } from 'lucide-react';
+import { Film, Sparkles } from 'lucide-react';
 import { getImageUrl, getProxyImageUrl } from '../utils/parser';
 
 interface ImageWithFallbackProps extends React.ImgHTMLAttributes<HTMLImageElement> {
@@ -7,24 +7,26 @@ interface ImageWithFallbackProps extends React.ImgHTMLAttributes<HTMLImageElemen
   containerClassName?: string;
   priority?: boolean;
   /**
-   * Logical display width (in CSS px), used to request a smaller rendition
+   * Logical display width (in CSS px). Used to request a smaller rendition
    * from the CDN when the original artwork is full-size.
    */
   requestWidth?: number;
 }
 
 /**
- * Image wrapper built for reliability first, performance second.
+ * Image wrapper: fast CDN first, original host as backup.
  *
- * Source order depends on the asset:
- *  - WordPress thumbnails (e.g. `...-300x165.jpg`) are already small → load
- *    them **directly** from the upstream host.
- *  - Full-size artwork (JAV covers) → load a resized CDN rendition first, then
- *    fall back to the original file.
- *
- * The gradient/shimmer sits *behind* the image and the `<img>` has no opacity
- * gate, so a slow load (or a missed `onLoad` on cached images) can never leave
- * a card blank. If every source fails, a themed cover with the title is shown.
+ *  - NekoPoi artwork is served through the Photon CDN (global edge cache,
+ *    resized to the width actually displayed). Loading thumbnails straight
+ *    from `nekopoi.care` was the reason some cards took ~1 minute: browsers
+ *    keep a slow image request open for a long time before firing `error`,
+ *    so the fallback never got a chance.
+ *  - If the CDN fails, the original URL is tried; if that fails too, a themed
+ *    cover with the title is shown.
+ *  - A visible shimmer + pulsing sparkle overlay is displayed **above** the
+ *    image while it loads and is dismissed by `onLoad`, by polling
+ *    `img.complete`, or by a safety timeout — so it can never cover a poster
+ *    forever.
  */
 export const ImageWithFallback: React.FC<ImageWithFallbackProps> = ({
   src,
@@ -43,10 +45,8 @@ export const ImageWithFallback: React.FC<ImageWithFallbackProps> = ({
 
   const sources = useMemo(() => {
     if (!directSrc) return [] as string[];
-    const isPreSizedThumbnail = /-\d{2,4}x\d{2,4}\.(jpe?g|png|webp)$/i.test(directSrc);
-    const ordered = isPreSizedThumbnail
-      ? [directSrc, proxySrc]
-      : [proxySrc || directSrc, directSrc];
+    // Photon first (fast + resized), original host as the fallback.
+    const ordered = [proxySrc || directSrc, directSrc];
     return Array.from(new Set(ordered.filter(Boolean)));
   }, [directSrc, proxySrc]);
 
@@ -62,24 +62,23 @@ export const ImageWithFallback: React.FC<ImageWithFallbackProps> = ({
   const currentSrc = attempt < sources.length ? sources[attempt] : '';
   const failed = !currentSrc;
 
-  // Some browsers finish cached images before React attaches `onLoad`.
+  // Cached images can finish before React attaches `onLoad`.
   useEffect(() => {
-    const img = imgRef.current;
-    if (img && img.complete && img.naturalWidth > 0) {
-      setLoaded(true);
-    }
-  }, [currentSrc]);
-
-  useEffect(() => {
-    if (!currentSrc) return;
-    const timer = setTimeout(() => {
+    if (loaded || !currentSrc) return;
+    const interval = setInterval(() => {
       const img = imgRef.current;
       if (img && img.complete && img.naturalWidth > 0) setLoaded(true);
-    }, 1200);
-    return () => clearTimeout(timer);
-  }, [currentSrc]);
+    }, 400);
+    // Never leave the loading overlay on top of a rendered poster.
+    const safety = setTimeout(() => setLoaded(true), 10000);
+    return () => {
+      clearInterval(interval);
+      clearTimeout(safety);
+    };
+  }, [currentSrc, loaded]);
 
   const handleError = () => {
+    setLoaded(false);
     setAttempt((previous) => previous + 1);
   };
 
@@ -90,16 +89,6 @@ export const ImageWithFallback: React.FC<ImageWithFallbackProps> = ({
         className="absolute inset-0 bg-gradient-to-br from-dark-850 via-dark-900 to-dark-950"
         aria-hidden
       />
-
-      {/* Shimmer stays behind the artwork */}
-      {!failed && !loaded && (
-        <div
-          className="absolute inset-0 bg-gradient-to-br from-dark-850 via-dark-900 to-dark-950"
-          aria-hidden
-        >
-          <div className="absolute inset-y-0 -left-full w-[200%] bg-gradient-to-r from-transparent via-brand-rose/10 to-transparent animate-shimmer-wave" />
-        </div>
-      )}
 
       {!failed && (
         <img
@@ -116,6 +105,23 @@ export const ImageWithFallback: React.FC<ImageWithFallbackProps> = ({
           {...(priority ? { fetchpriority: 'high' } : {})}
           {...props}
         />
+      )}
+
+      {/* Loading animation (shimmer wave + pulsing sparkle), always on top but
+          pointer-events-none and auto-dismissed once the image is ready. */}
+      {!failed && !loaded && (
+        <div className="pointer-events-none absolute inset-0 z-10 overflow-hidden bg-dark-950/75">
+          <div className="absolute inset-0 overflow-hidden">
+            <div className="absolute inset-y-0 -left-full w-[200%] bg-gradient-to-r from-transparent via-brand-rose/25 to-transparent animate-shimmer-wave" />
+          </div>
+          <div className="absolute inset-0 flex items-center justify-center">
+            <span className="absolute w-9 h-9 rounded-full bg-brand-rose/20 animate-ping" />
+            <Sparkles
+              className="relative w-5 h-5 text-brand-pink fill-brand-pink/40 animate-spin"
+              style={{ animationDuration: '2.5s' }}
+            />
+          </div>
+        </div>
       )}
 
       {failed && (

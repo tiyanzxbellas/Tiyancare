@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'v4';
+const CACHE_VERSION = 'v5';
 const CORE_CACHE = `nekostream-core-${CACHE_VERSION}`;
 const IMAGE_CACHE = `nekostream-images-${CACHE_VERSION}`;
 const CORE_ASSETS = ['/', '/index.html', '/icon.svg', '/manifest.json'];
