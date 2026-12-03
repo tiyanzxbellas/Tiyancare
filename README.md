@@ -96,17 +96,29 @@ menampilkan data live tanpa perubahan konfigurasi.
 ---
 ## 🎬 Catatan Ekstraksi Video (Error 403)
 
-Server scraper upstream saat ini sering menyelesaikan job ekstraksi dengan
+Server scraper upstream sering menyelesaikan job ekstraksi dengan
 `{"success": false, "error": "Status: 403"}` karena Cloudflare/host video memblokir
-IP data center. Aplikasi kini:
+IP data center. Karena itu aplikasi sekarang **membaca ulang halaman NekoPoi
+sendiri dari browser pengguna** (client-side scrape) sebagai jalur utama:
 
-- memantau job lewat `/api/jobs` (endpoint `/api/job/:id` bisa tertahan di status
-  `processing` walau worker sudah selesai),
-- menampilkan pesan kegagalan yang jelas (bukan "Menunggu status..." tanpa akhir),
-- menyediakan tombol **Buka di NekoPoi** sebagai jalur manual saat link video
-  tidak bisa diambil.
+1. Saat detail dibuka dan server stream kosong, aplikasi otomatis mengambil HTML
+   halaman post lewat proxy CORS publik (`api.allorigins.win`, dengan fallback
+   `codetabs`/`corsproxy`) — lihat `src/utils/scrapeEmbed.ts`.
+2. HTML diparse: iframe player di `#nk-stream-1`, `#nk-stream-2`, `#nk-stream-3`
+   dan `.nk-player-frame` dibaca, plus fallback regex untuk URL embed yang
+   ditulis sebagai JSON (`https:\/\/host\/e\/id`) atau `//host/e/id`.
+3. Link hasil scrape langsung dipakai sebagai server di player (iframe embed
+   dimuat oleh browser pengguna, jadi tidak kena blokir IP server).
+4. Hasil disimpan di `localStorage` selama 30 menit per halaman. Tombol
+   **Scrape Ulang** (di empty-state maupun toolbar player) memaksa pembacaan
+   baru tanpa cache — berguna ketika NekoPoi mengganti domain/server video.
+5. Job API (`/api/extract` + `/api/jobs`) tetap dipakai sebagai cadangan kalau
+   halaman tidak memuat iframe yang bisa dibaca.
 
-Jika akses scraper pulih, video akan otomatis bisa diputar lagi tanpa perubahan kode.
+Catatan: kalau player embed tetap kosong, host video (DoodStream/Streampoi/
+Playmogo) mungkin diblokir Internet Positif di jaringan Anda — gunakan tombol
+**Tab Baru** atau VPN. Tidak ada domain embed yang di-hardcode: semua link
+diambil dari HTML live, jadi pergantian domain server otomatis terikuti.
 
 ---
 
