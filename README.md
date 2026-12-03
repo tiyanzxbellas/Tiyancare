@@ -104,7 +104,11 @@ aplikasi mengambil link video **langsung dari API NekoPoi, dari browser pengguna
 (lihat `src/utils/scrapeEmbed.ts`):
 
 1. `GET https://nekopoi.care/wp-json/wp/v2/posts?slug=<slug>&_fields=id`
-   → ID post (WordPress REST, mengizinkan CORS).
+   → ID post (WordPress REST, mengizinkan CORS). Kalau kosong berarti halaman
+   itu **halaman seri** (`/hentai/<slug>/`, `/jav/<slug>/`, bukan episode):
+   aplikasi mencari episode terbarunya lewat
+   `wp/v2/posts?search=<judul>&orderby=date&order=desc` lalu memakai ID episode
+   tersebut (kandidat dicoba satu per satu sampai ada `stream`).
 2. Namespace API tema dibuat acak (mis. `F2fLJ.../api`) dan dirotasi, jadi
    didaftar dari `https://nekopoi.care/wp-json/` (`namespaces`) lalu di-cache 6 jam.
 3. `GET https://nekopoi.care/wp-json/<namespace>/post2?id=<postId>`
