@@ -10,6 +10,7 @@ import {
   Maximize,
   Minimize,
   ScreenShare,
+  RefreshCw,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 
@@ -231,8 +232,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         <div>
           <h3 className="text-base font-bold text-white">Server Video Belum Tersedia</h3>
           <p className="text-xs text-slate-400 mt-1 max-w-md mx-auto">
-            Link video diambil langsung dari server NekoPoi. Klik tombol di bawah untuk mencoba
-            mengambil ulang, atau buka halaman sumbernya secara manual.
+            Link video dibaca langsung dari halaman NekoPoi (bukan dari server scraper). Tekan tombol
+            di bawah untuk scrape ulang halaman sumber dan mencari server yang masih aktif.
           </p>
         </div>
 
@@ -250,7 +251,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-brand-rose to-brand-purple text-white text-xs font-bold shadow-lg shadow-brand-rose/25 hover:scale-105 transition-all disabled:opacity-50"
             >
               <Zap className="w-4 h-4 fill-white" />
-              {isExtracting ? 'Mengekstrak Video...' : 'Ekstrak Video Otomatis'}
+              {isExtracting ? 'Membaca Halaman NekoPoi...' : 'Scrape Ulang & Cari Video'}
             </button>
           )}
 
@@ -329,10 +330,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             const isCurrent = activeStreamIndex === idx;
             const isPlaymogo = url.includes('playmogo');
             const isStreampoi = url.includes('streampoi');
+            const isDood = url.includes('dood');
+            const isDirect = /\.(m3u8|mp4)(?:$|[?#])/i.test(url);
             const label = isPlaymogo
               ? `Playmogo ${idx + 1}`
               : isStreampoi
               ? `Streampoi ${idx + 1}`
+              : isDood
+              ? `DoodStream ${idx + 1}`
+              : isDirect
+              ? `Direct ${idx + 1}`
               : `Server ${idx + 1}`;
 
             return (
@@ -352,8 +359,20 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           })}
         </div>
 
-        {/* Action Tools: Fullscreen Landscape, Tab Baru, Reload, Salin */}
+        {/* Action Tools: Scrape ulang, Fullscreen Landscape, Tab Baru, Reload, Salin */}
         <div className="flex items-center gap-1.5">
+          {onExtractStream && (
+            <button
+              onClick={onExtractStream}
+              disabled={isExtracting}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-dark-850 hover:bg-dark-800 text-slate-300 hover:text-white border border-slate-700 text-xs font-semibold transition-all disabled:opacity-50"
+              title="Baca ulang halaman NekoPoi untuk mencari server/embed terbaru"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isExtracting ? 'animate-spin' : ''}`} />
+              <span className="hidden sm:inline">{isExtracting ? 'Scraping...' : 'Scrape Ulang'}</span>
+            </button>
+          )}
+
           {/* Tombol Rentang / Layar Penuh Landscape */}
           <button
             onClick={toggleFullscreenLandscape}
@@ -402,6 +421,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           </button>
         </div>
       </div>
+
+      {!isDirectHls && (
+        <p className="px-3 sm:px-4 pb-3 text-[11px] leading-relaxed text-slate-500">
+          Player dimuat langsung dari server video (embed). Kalau layar kosong atau diblokir, tekan{' '}
+          <span className="text-slate-400 font-semibold">Scrape Ulang</span> untuk membaca link
+          terbaru, atau <span className="text-slate-400 font-semibold">Tab Baru</span> untuk membuka
+          di jendela terpisah.
+        </p>
+      )}
     </div>
   );
 };

@@ -25,6 +25,30 @@ import { DetailData, EpisodeItem, DownloadGroup } from '../types/api';
 import { ImageWithFallback } from './ImageWithFallback';
 import { VideoPlayer } from './VideoPlayer';
 import { cleanTitle } from '../utils/parser';
+import { scrapeEmbedStreams, ScrapedStream } from '../utils/scrapeEmbed';
+
+/** Normalise a stream URL so duplicates with http/https or trailing slashes collapse. */
+const streamKey = (url: string): string =>
+  url
+    .trim()
+    .toLowerCase()
+    .replace(/^http:\/\//, 'https://')
+    .replace(/\/+$/, '');
+
+/** Append newly found stream URLs, keeping the existing order and avoiding duplicates. */
+const mergeStreamLinks = (prev: string[], incoming: string[]): string[] => {
+  const seen = new Set(prev.map(streamKey));
+  const next = [...prev];
+
+  incoming.forEach((link) => {
+    const key = streamKey(link);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    next.push(link);
+  });
+
+  return next;
+};
 
 export const DetailView: React.FC = () => {
   const {
@@ -47,6 +71,21 @@ export const DetailView: React.FC = () => {
   const [extractError, setExtractError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  /**
+   * Read the live NekoPoi page from the user's browser and merge any embed
+   * player found into the server list. This is the fallback that keeps working
+   * when the public extraction API is blocked by the upstream host (403) or
+   * when NekoPoi replaced the video/server links.
+   */
+  const tryLiveScrape = useCallback(async (pageUrl: string, force: boolean): Promise<ScrapedStream[]> => {
+    const streams = await scrapeEmbedStreams(pageUrl, { force });
+    if (streams.length > 0) {
+      const urls = streams.map((stream) => stream.url);
+      setExtractedLinks((prev) => mergeStreamLinks(prev, urls));
+    }
+    return streams;
+  }, []);
+
   // Load detail whenever activeDetailUrl changes
   const loadDetail = useCallback(async (url: string) => {
     setLoading(true);
@@ -57,8 +96,11 @@ export const DetailView: React.FC = () => {
       const data = await api.getDetail(url);
       setDetail(data);
 
+      let hasStreams = false;
+
       // If it's a standalone episode or has stream links right away
       if (data.streamLinks && data.streamLinks.length > 0) {
+        hasStreams = true;
         setActiveStreamIndex(0);
         // Add to watch history
         addToHistory({
@@ -75,6 +117,7 @@ export const DetailView: React.FC = () => {
         try {
           const epData = await api.getDetail(firstEp.link);
           if (epData.streamLinks && epData.streamLinks.length > 0) {
+            hasStreams = true;
             setDetail((prev) => (prev ? { ...prev, streamLinks: epData.streamLinks, downloadLinks: epData.downloadLinks } : prev));
             setActiveStreamIndex(0);
           }
@@ -82,12 +125,31 @@ export const DetailView: React.FC = () => {
           // ignore auto ep fetch error
         }
       }
+
+      // Backend scraper returned no stream (usually blocked with 403) — read the
+      // page ourselves so the player is not left empty.
+      if (!hasStreams) {
+        const pageUrl = (data.episodes && data.episodes.length > 0 ? data.episodes[0].link : data.url) || url;
+        tryLiveScrape(pageUrl, false)
+          .then((streams) => {
+            if (streams.length > 0) {
+              addToast({
+                type: 'success',
+                title: 'Link Video Ditemukan',
+                message: `${streams.length} server dibaca langsung dari halaman NekoPoi.`,
+              });
+            }
+          })
+          .catch(() => {
+            // Silent: the user can still press the extract button.
+          });
+      }
     } catch (err: any) {
       setError(err.message || 'Gagal memuat detail konten.');
     } finally {
       setLoading(false);
     }
-  }, [addToHistory]);
+  }, [addToHistory, addToast, tryLiveScrape]);
 
   useEffect(() => {
     if (activeDetailUrl) {
@@ -113,6 +175,9 @@ export const DetailView: React.FC = () => {
         };
       });
       setActiveStreamIndex(0);
+      // Server list belongs to the previous episode: drop it and scrape again.
+      setExtractedLinks([]);
+      setExtractError(null);
       addToHistory({
         title: cleanTitle(detail?.title || ep.title),
         link: ep.link,
@@ -124,6 +189,12 @@ export const DetailView: React.FC = () => {
         title: 'Memuat Episode',
         message: ep.title,
       });
+
+      if (!epData.streamLinks || epData.streamLinks.length === 0) {
+        tryLiveScrape(ep.link, false).catch(() => {
+          // Silent fallback; the extract button stays available.
+        });
+      }
     } catch (err: any) {
       addToast({
         type: 'error',
@@ -144,26 +215,59 @@ export const DetailView: React.FC = () => {
     setExtractError(null);
     addToast({
       type: 'info',
-      title: 'Mengekstrak Video...',
-      message: 'Menghubungi server ekstraksi video...',
+      title: 'Membaca Ulang Halaman NekoPoi...',
+      message: 'Mencari link server video terbaru langsung dari halaman sumber.',
     });
 
     try {
+      // 1) Scrape the live page from the user's own browser. NekoPoi and the
+      //    embed hosts block the extraction API's datacenter IP (403), but the
+      //    post page itself is still readable — so we read the iframe players
+      //    ourselves instead of waiting for a job that fails.
+      let liveStreams: ScrapedStream[] = [];
+      try {
+        liveStreams = await tryLiveScrape(targetUrl, true);
+      } catch {
+        liveStreams = [];
+      }
+
+      if (liveStreams.length > 0) {
+        addToast({
+          type: 'success',
+          title: 'Link Video Ditemukan!',
+          message: `${liveStreams.length} server dibaca langsung dari NekoPoi (${liveStreams
+            .slice(0, 3)
+            .map((stream) => stream.label)
+            .join(', ')}).`,
+        });
+        return;
+      }
+
+      // 2) Nothing playable in the page markup — ask the extraction API as a
+      //    second opinion (it may still work when NekoPoi/embed host allows it).
+      addToast({
+        type: 'info',
+        title: 'Scrape Langsung Kosong',
+        message: 'Mencoba server ekstraksi cadangan...',
+      });
+
       const res = await api.startExtract(targetUrl);
 
-      if (res.embedLinks && res.embedLinks.length > 0) {
-        setExtractedLinks(res.embedLinks);
+      const apiEmbedLinks = res.embedLinks || [];
+
+      if (apiEmbedLinks.length > 0) {
+        setExtractedLinks((prev) => mergeStreamLinks(prev, apiEmbedLinks));
         addToast({
           type: 'success',
           title: 'Ekstraksi Berhasil!',
-          message: `Ditemukan ${res.embedLinks.length} server streaming baru.`,
+          message: `Ditemukan ${apiEmbedLinks.length} server streaming baru.`,
         });
         return;
       }
 
       if (!res.jobId) {
         const message = res.message || 'Server ekstraksi tidak mengembalikan job.';
-        setExtractError(message);
+        setExtractError(`${message} Halaman NekoPoi juga tidak memuat iframe player yang bisa dibaca.`);
         addToast({ type: 'error', title: 'Ekstraksi Gagal', message });
         return;
       }
@@ -177,7 +281,7 @@ export const DetailView: React.FC = () => {
         const links = jobRes.job?.embedLinks || [];
 
         if (links.length > 0) {
-          setExtractedLinks(links);
+          setExtractedLinks((prev) => mergeStreamLinks(prev, links));
           setExtractError(null);
           addToast({
             type: 'success',
@@ -190,8 +294,8 @@ export const DetailView: React.FC = () => {
         if (jobRes.job?.status === 'failed') {
           const reason = jobRes.job.error || jobRes.message;
           const message = reason
-            ? `Server scraper menolak permintaan (${reason}). Coba lagi nanti atau tonton langsung di NekoPoi.`
-            : 'Server scraper gagal mengekstrak video ini. Coba lagi nanti atau tonton langsung di NekoPoi.';
+            ? `Tidak ada iframe player yang bisa dibaca dari halaman NekoPoi, dan server scraper menolak permintaan (${reason}). Coba "Scrape Ulang" beberapa saat lagi, atau buka halaman NekoPoi langsung (beberapa server butuh VPN).`
+            : 'Tidak ada iframe player yang bisa dibaca dari halaman NekoPoi, dan server scraper gagal mengekstrak video ini. Coba "Scrape Ulang" atau buka halaman NekoPoi langsung.';
           setExtractError(message);
           addToast({ type: 'error', title: 'Ekstraksi Gagal', message });
           return;
@@ -199,11 +303,13 @@ export const DetailView: React.FC = () => {
       }
 
       const timeoutMessage =
-        'Server ekstraksi tidak mengirim hasil setelah 40 detik. Server NekoPoi kemungkinan sedang memblokir scraper (403), jadi link video belum bisa diambil.';
+        'Halaman NekoPoi tidak memuat iframe player yang bisa dibaca, dan server ekstraksi tidak mengirim hasil setelah 40 detik. Coba "Scrape Ulang" nanti atau buka halaman NekoPoi langsung.';
       setExtractError(timeoutMessage);
       addToast({ type: 'error', title: 'Ekstraksi Timeout', message: timeoutMessage });
     } catch (err: any) {
-      const message = err?.message || 'Tidak dapat menghubungi server ekstraksi.';
+      const message =
+        err?.message ||
+        'Gagal membaca halaman NekoPoi dan tidak dapat menghubungi server ekstraksi. Periksa koneksi lalu coba lagi.';
       setExtractError(message);
       addToast({
         type: 'error',
@@ -229,7 +335,9 @@ export const DetailView: React.FC = () => {
   // Combine native streams and newly extracted streams
   const allStreams = [
     ...(detail?.streamLinks || []),
-    ...extractedLinks.filter((link) => !detail?.streamLinks?.includes(link)),
+    ...extractedLinks.filter(
+      (link) => !(detail?.streamLinks || []).some((native) => streamKey(native) === streamKey(link))
+    ),
   ];
 
   const currentStreamUrl = allStreams[activeStreamIndex] || null;
@@ -535,7 +643,7 @@ export const DetailView: React.FC = () => {
                 <div className="p-4 rounded-2xl bg-brand-purple/10 border border-brand-purple/30 space-y-2">
                   <h4 className="text-xs font-bold text-brand-purple flex items-center gap-1.5">
                     <CheckCircle2 className="w-4 h-4" />
-                    Hasil Ekstraksi Stream Tambahan
+                    Hasil Scrape Langsung dari Halaman NekoPoi
                   </h4>
                   <div className="flex flex-col gap-1.5">
                     {extractedLinks.map((link, idx) => (
