@@ -62,31 +62,36 @@ export function extractEpisodeNumber(title: string): string | null {
 }
 
 /**
- * Transforms hotlink-protected or CORS-restricted image URLs (such as nekopoi.care)
- * to load via WordPress Jetpack Photon CDN (i0.wp.com) which serves images with proper CORS headers.
+ * Returns the image URL exactly as provided by the upstream catalogue.
  *
- * When `width` is provided, Photon is asked for a smaller, compressed rendition so
- * cards/thumbnails download only a few kilobytes instead of the full-size artwork.
- * WordPress thumbnail files (e.g. `...-300x165.jpg`) are already optimised and left
- * untouched.
+ * We now load artwork directly from the source host: the `<img>` tag sends no
+ * referrer, so hotlink rules do not apply, and the browser can cache it
+ * normally. (The previous Photon-only rewrite rate-limited a lot of requests,
+ * which made posters appear broken or never load.)
  */
-export function getImageUrl(url: string | undefined | null, width?: number): string {
+export function getImageUrl(url: string | undefined | null): string {
+  return url ? url.trim() : '';
+}
+
+/**
+ * Photon CDN variant of an image URL, used only as a fallback when the direct
+ * upstream host rejects the request. `width` asks Photon for a smaller,
+ * compressed rendition (e.g. `?w=360&quality=75`).
+ */
+export function getProxyImageUrl(url: string | undefined | null, width?: number): string {
   if (!url) return '';
   const cleanUrl = url.trim();
-
-  let resolved = cleanUrl;
-
-  // If URL contains nekopoi.care and hasn't been proxied yet
-  if (cleanUrl.includes('nekopoi.care') && !cleanUrl.includes('wp.com')) {
-    const pathWithoutProtocol = cleanUrl.replace(/^https?:\/\//i, '');
-    resolved = `https://i0.wp.com/${pathWithoutProtocol}`;
+  if (!cleanUrl.includes('nekopoi.care') || cleanUrl.includes('wp.com')) {
+    return '';
   }
 
-  const isPhoton = resolved.startsWith('https://i0.wp.com/');
+  const pathWithoutProtocol = cleanUrl.replace(/^https?:\/\//i, '');
+  let resolved = `https://i0.wp.com/${pathWithoutProtocol}`;
+
   const isPreSizedThumbnail = /-\d{2,4}x\d{2,4}\.(jpe?g|png|webp)$/i.test(resolved);
   const alreadyHasWidth = /[?&]w=\d+/i.test(resolved);
 
-  if (isPhoton && width && width > 0 && !isPreSizedThumbnail && !alreadyHasWidth) {
+  if (width && width > 0 && !isPreSizedThumbnail && !alreadyHasWidth) {
     const separator = resolved.includes('?') ? '&' : '?';
     resolved = `${resolved}${separator}w=${Math.round(width)}&quality=75`;
   }

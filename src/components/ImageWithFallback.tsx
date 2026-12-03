@@ -1,25 +1,30 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Film } from 'lucide-react';
-import { getImageUrl } from '../utils/parser';
+import { getImageUrl, getProxyImageUrl } from '../utils/parser';
 
 interface ImageWithFallbackProps extends React.ImgHTMLAttributes<HTMLImageElement> {
   fallbackSrc?: string;
   containerClassName?: string;
   priority?: boolean;
   /**
-   * Logical display width (in CSS px). Used to request a smaller, compressed
-   * rendition from the Photon CDN instead of downloading the full artwork.
+   * Logical display width (in CSS px), used to request a smaller rendition
+   * from the CDN when the original artwork is full-size.
    */
   requestWidth?: number;
 }
 
 /**
- * Image wrapper tuned for speed:
- *  - an instant gradient backdrop means there is never a blank/「slow」 rectangle
- *  - Photon URLs are requested at the size actually needed (few KB instead of ~200 KB)
- *  - a single direct-URL retry happens immediately on error (no artificial 1s/2s delays)
- *  - if every source fails, a themed cover with the title replaces the old
- *    "Poster Preview / tidak tersedia" text
+ * Image wrapper built for reliability first, performance second.
+ *
+ * Source order depends on the asset:
+ *  - WordPress thumbnails (e.g. `...-300x165.jpg`) are already small → load
+ *    them **directly** from the upstream host.
+ *  - Full-size artwork (JAV covers) → load a resized CDN rendition first, then
+ *    fall back to the original file.
+ *
+ * The gradient/shimmer sits *behind* the image and the `<img>` has no opacity
+ * gate, so a slow load (or a missed `onLoad` on cached images) can never leave
+ * a card blank. If every source fails, a themed cover with the title is shown.
  */
 export const ImageWithFallback: React.FC<ImageWithFallbackProps> = ({
   src,
@@ -30,32 +35,52 @@ export const ImageWithFallback: React.FC<ImageWithFallbackProps> = ({
   requestWidth = 400,
   ...props
 }) => {
-  const directSrc = useMemo(() => (src ? String(src).trim() : ''), [src]);
-  const optimizedSrc = useMemo(
-    () => getImageUrl(directSrc, requestWidth),
+  const directSrc = useMemo(() => getImageUrl(src), [src]);
+  const proxySrc = useMemo(
+    () => getProxyImageUrl(directSrc, requestWidth),
     [directSrc, requestWidth]
   );
 
+  const sources = useMemo(() => {
+    if (!directSrc) return [] as string[];
+    const isPreSizedThumbnail = /-\d{2,4}x\d{2,4}\.(jpe?g|png|webp)$/i.test(directSrc);
+    const ordered = isPreSizedThumbnail
+      ? [directSrc, proxySrc]
+      : [proxySrc || directSrc, directSrc];
+    return Array.from(new Set(ordered.filter(Boolean)));
+  }, [directSrc, proxySrc]);
+
+  const [attempt, setAttempt] = useState<number>(0);
   const [loaded, setLoaded] = useState<boolean>(false);
-  const [failed, setFailed] = useState<boolean>(false);
-  const [usingDirect, setUsingDirect] = useState<boolean>(false);
+  const imgRef = useRef<HTMLImageElement | null>(null);
 
   useEffect(() => {
+    setAttempt(0);
     setLoaded(false);
-    setFailed(false);
-    setUsingDirect(false);
   }, [directSrc, requestWidth]);
 
-  const currentSrc = usingDirect || !optimizedSrc ? directSrc : optimizedSrc;
-  const hasImage = Boolean(currentSrc) && !failed;
+  const currentSrc = attempt < sources.length ? sources[attempt] : '';
+  const failed = !currentSrc;
+
+  // Some browsers finish cached images before React attaches `onLoad`.
+  useEffect(() => {
+    const img = imgRef.current;
+    if (img && img.complete && img.naturalWidth > 0) {
+      setLoaded(true);
+    }
+  }, [currentSrc]);
+
+  useEffect(() => {
+    if (!currentSrc) return;
+    const timer = setTimeout(() => {
+      const img = imgRef.current;
+      if (img && img.complete && img.naturalWidth > 0) setLoaded(true);
+    }, 1200);
+    return () => clearTimeout(timer);
+  }, [currentSrc]);
 
   const handleError = () => {
-    // CDN failed → try the original host once, right away.
-    if (!usingDirect && directSrc && directSrc !== optimizedSrc) {
-      setUsingDirect(true);
-      return;
-    }
-    setFailed(true);
+    setAttempt((previous) => previous + 1);
   };
 
   return (
@@ -66,8 +91,19 @@ export const ImageWithFallback: React.FC<ImageWithFallbackProps> = ({
         aria-hidden
       />
 
-      {hasImage ? (
+      {/* Shimmer stays behind the artwork */}
+      {!failed && !loaded && (
+        <div
+          className="absolute inset-0 bg-gradient-to-br from-dark-850 via-dark-900 to-dark-950"
+          aria-hidden
+        >
+          <div className="absolute inset-y-0 -left-full w-[200%] bg-gradient-to-r from-transparent via-brand-rose/10 to-transparent animate-shimmer-wave" />
+        </div>
+      )}
+
+      {!failed && (
         <img
+          ref={imgRef}
           src={currentSrc}
           alt={alt}
           referrerPolicy="no-referrer"
@@ -76,13 +112,13 @@ export const ImageWithFallback: React.FC<ImageWithFallbackProps> = ({
           draggable={false}
           onLoad={() => setLoaded(true)}
           onError={handleError}
-          className={`${className} transition-opacity duration-300 ${
-            loaded ? 'opacity-100' : 'opacity-0'
-          }`}
+          className={className}
           {...(priority ? { fetchpriority: 'high' } : {})}
           {...props}
         />
-      ) : (
+      )}
+
+      {failed && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 p-3 text-center">
           <div className="w-9 h-9 rounded-lg bg-dark-800/90 border border-slate-700/70 flex items-center justify-center shadow">
             <Film className="w-4 h-4 text-brand-rose/70" />
@@ -90,13 +126,6 @@ export const ImageWithFallback: React.FC<ImageWithFallbackProps> = ({
           <span className="text-[10px] font-semibold text-slate-300 line-clamp-2 leading-tight px-1">
             {alt}
           </span>
-        </div>
-      )}
-
-      {/* Lightweight shimmer instead of the old spinner + retry counter */}
-      {hasImage && !loaded && (
-        <div className="absolute inset-0 bg-gradient-to-br from-dark-850 via-dark-900 to-dark-950" aria-hidden>
-          <div className="absolute inset-y-0 -left-full w-[200%] bg-gradient-to-r from-transparent via-brand-rose/10 to-transparent animate-shimmer-wave" />
         </div>
       )}
     </div>
