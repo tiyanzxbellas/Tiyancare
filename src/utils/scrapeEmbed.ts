@@ -259,16 +259,16 @@ function makeStream(url: string, labelHint = '', index = 0): ScrapedStream {
 function slugFromPageUrl(pageUrl: string): string | null {
   try {
     const url = new URL(pageUrl);
-    const segments = url.pathname.split('/').filter(Boolean);
+    const segments = url.pathname
+      .split('/')
+      .filter(Boolean)
+      .filter((segment) => !/^\d+$/.test(segment))
+      .filter((segment) => !['feed', 'amp', 'page', 'print'].includes(segment.toLowerCase()));
     if (segments.length === 0) return null;
 
-    // Skip taxonomy prefixes: /category/x/, /hentai/x/, /jav/x/ ...
-    const knownPrefixes = new Set(['category', 'hentai', 'jav', 'genre', 'tag', 'page', 'author']);
-    const candidate = knownPrefixes.has(segments[0].toLowerCase()) && segments.length > 1
-      ? segments[1]
-      : segments[segments.length - 1];
-
-    return candidate || null;
+    // Use the last meaningful segment: `/hentai/<slug>/`, `/jav/<slug>/` and
+    // `/<slug>/` all end with the content slug (and `/page/2/` is ignored).
+    return segments[segments.length - 1].replace(/\.html?$/i, '') || null;
   } catch {
     return null;
   }
