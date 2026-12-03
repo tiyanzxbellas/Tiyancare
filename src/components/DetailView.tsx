@@ -44,6 +44,7 @@ export const DetailView: React.FC = () => {
   const [synopsisExpanded, setSynopsisExpanded] = useState<boolean>(false);
   const [extracting, setExtracting] = useState<boolean>(false);
   const [extractedLinks, setExtractedLinks] = useState<string[]>([]);
+  const [extractError, setExtractError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // Load detail whenever activeDetailUrl changes
@@ -51,6 +52,7 @@ export const DetailView: React.FC = () => {
     setLoading(true);
     setError(null);
     setExtractedLinks([]);
+    setExtractError(null);
     try {
       const data = await api.getDetail(url);
       setDetail(data);
@@ -139,14 +141,16 @@ export const DetailView: React.FC = () => {
     if (!targetUrl) return;
 
     setExtracting(true);
+    setExtractError(null);
     addToast({
       type: 'info',
       title: 'Mengekstrak Video...',
-      message: 'Menghubungi server ekstraksi video background...',
+      message: 'Menghubungi server ekstraksi video...',
     });
 
     try {
       const res = await api.startExtract(targetUrl);
+
       if (res.embedLinks && res.embedLinks.length > 0) {
         setExtractedLinks(res.embedLinks);
         addToast({
@@ -154,34 +158,57 @@ export const DetailView: React.FC = () => {
           title: 'Ekstraksi Berhasil!',
           message: `Ditemukan ${res.embedLinks.length} server streaming baru.`,
         });
-      } else if (res.jobId) {
-        addToast({
-          type: 'info',
-          title: 'Tugas Ekstraksi Dimulai',
-          message: `Job ID: ${res.jobId}. Menunggu status...`,
-        });
-        // Poll job once after 3s
-        setTimeout(async () => {
-          try {
-            const jobRes = await api.getJobById(res.jobId!);
-            if (jobRes.job?.embedLinks && jobRes.job.embedLinks.length > 0) {
-              setExtractedLinks(jobRes.job.embedLinks);
-              addToast({
-                type: 'success',
-                title: 'Ekstraksi Selesai!',
-                message: 'Server stream baru siap dimainkan.',
-              });
-            }
-          } catch {
-            // ignore
-          }
-        }, 3000);
+        return;
       }
+
+      if (!res.jobId) {
+        const message = res.message || 'Server ekstraksi tidak mengembalikan job.';
+        setExtractError(message);
+        addToast({ type: 'error', title: 'Ekstraksi Gagal', message });
+        return;
+      }
+
+      // Poll until the worker finishes (the API can take a while) or times out.
+      const deadline = Date.now() + 40000;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 2500));
+
+        const jobRes = await api.getJobById(res.jobId);
+        const links = jobRes.job?.embedLinks || [];
+
+        if (links.length > 0) {
+          setExtractedLinks(links);
+          setExtractError(null);
+          addToast({
+            type: 'success',
+            title: 'Ekstraksi Selesai!',
+            message: 'Server stream baru siap dimainkan.',
+          });
+          return;
+        }
+
+        if (jobRes.job?.status === 'failed') {
+          const reason = jobRes.job.error || jobRes.message;
+          const message = reason
+            ? `Server scraper menolak permintaan (${reason}). Coba lagi nanti atau tonton langsung di NekoPoi.`
+            : 'Server scraper gagal mengekstrak video ini. Coba lagi nanti atau tonton langsung di NekoPoi.';
+          setExtractError(message);
+          addToast({ type: 'error', title: 'Ekstraksi Gagal', message });
+          return;
+        }
+      }
+
+      const timeoutMessage =
+        'Server ekstraksi tidak mengirim hasil setelah 40 detik. Server NekoPoi kemungkinan sedang memblokir scraper (403), jadi link video belum bisa diambil.';
+      setExtractError(timeoutMessage);
+      addToast({ type: 'error', title: 'Ekstraksi Timeout', message: timeoutMessage });
     } catch (err: any) {
+      const message = err?.message || 'Tidak dapat menghubungi server ekstraksi.';
+      setExtractError(message);
       addToast({
         type: 'error',
         title: 'Ekstraksi Gagal',
-        message: err.message || 'Tidak dapat mengekstrak stream.',
+        message,
       });
     } finally {
       setExtracting(false);
@@ -303,6 +330,8 @@ export const DetailView: React.FC = () => {
               onSelectStream={(idx) => setActiveStreamIndex(idx)}
               onExtractStream={handleStartExtract}
               isExtracting={extracting}
+              extractError={extractError}
+              sourceUrl={detail.url || activeDetailUrl}
             />
           </div>
 

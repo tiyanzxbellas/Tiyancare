@@ -94,6 +94,22 @@ menampilkan data live tanpa perubahan konfigurasi.
   cache tidak tertahan transparan.
 
 ---
+## 🎬 Catatan Ekstraksi Video (Error 403)
+
+Server scraper upstream saat ini sering menyelesaikan job ekstraksi dengan
+`{"success": false, "error": "Status: 403"}` karena Cloudflare/host video memblokir
+IP data center. Aplikasi kini:
+
+- memantau job lewat `/api/jobs` (endpoint `/api/job/:id` bisa tertahan di status
+  `processing` walau worker sudah selesai),
+- menampilkan pesan kegagalan yang jelas (bukan "Menunggu status..." tanpa akhir),
+- menyediakan tombol **Buka di NekoPoi** sebagai jalur manual saat link video
+  tidak bisa diambil.
+
+Jika akses scraper pulih, video akan otomatis bisa diputar lagi tanpa perubahan kode.
+
+---
+
 ## 🚀 Cara Menjalankan Secara Lokal (Development)
 
 1. **Install Dependensi:**
