@@ -51,9 +51,20 @@ if (typeof window !== 'undefined') {
 
 // Register Service Worker for PWA
 if ('serviceWorker' in navigator) {
+  // When a new worker (e.g. cache fix) takes over, reload once so the updated
+  // cache policy applies immediately instead of after a manual refresh.
+  let swRefreshing = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (swRefreshing) return;
+    swRefreshing = true;
+    window.location.reload();
+  });
+
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('/sw.js')
+    navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' })
       .then((registration) => {
+        // Pick up a new worker immediately (e.g. after fixing broken image caches).
+        registration.update().catch(() => {});
         console.log('PWA Service Worker registered successfully:', registration.scope);
       })
       .catch((error) => {

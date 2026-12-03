@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'v3';
+const CACHE_VERSION = 'v4';
 const CORE_CACHE = `nekostream-core-${CACHE_VERSION}`;
 const IMAGE_CACHE = `nekostream-images-${CACHE_VERSION}`;
 const CORE_ASSETS = ['/', '/index.html', '/icon.svg', '/manifest.json'];
@@ -47,21 +47,26 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Artwork / thumbnails: cache-first, so repeat visits paint instantly.
+  // Same-origin artwork only. Third-party images (Photon/NekoPoi/CDN) are left
+  // to the browser's HTTP cache: an opaque cross-origin response has status 0,
+  // so a 403/429 error would otherwise be cached as if it were a valid image
+  // and every poster would stay broken forever.
   if (request.destination === 'image') {
+    const sameOrigin = new URL(request.url).origin === self.location.origin;
+    if (!sameOrigin) return;
+
     event.respondWith(
       caches.open(IMAGE_CACHE).then(async (cache) => {
         const cached = await cache.match(request);
         if (cached) return cached;
         try {
           const response = await fetch(request);
-          if (response && (response.ok || response.type === 'opaque')) {
+          if (response && response.ok) {
             cache.put(request, response.clone()).catch(() => {});
           }
           return response;
         } catch (error) {
-          const fallback = await cache.match(request);
-          return fallback || Response.error();
+          return (await cache.match(request)) || Response.error();
         }
       })
     );

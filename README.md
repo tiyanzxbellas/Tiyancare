@@ -81,12 +81,14 @@ menampilkan data live tanpa perubahan konfigurasi.
 ### ⚡ Optimasi performa
 - `hentai_directory.json` dan `jav_directory.json` dimuat lewat **dynamic import** (chunk
   terpisah + prefetch saat idle), sehingga bundle awal turun dari ~1,1 MB menjadi ~273 KB.
-- Gambar diminta lewat Photon CDN pada ukuran yang benar-benar dipakai
-  (`?w=...&quality=75`), bukan full-size artwork.
-- Service Worker menyimpan gambar dengan strategi *cache-first*, jadi kunjungan berikutnya
-  tampil instan.
-- `preconnect` ke `i0.wp.com` dan placeholder gradien instan (tanpa spinner/retry delay)
-  membuat kartu tidak terlihat kosong saat memuat.
+- Thumbnail WordPress yang sudah kecil dimuat **langsung dari host asli**; artwork
+  full-size (cover JAV) diminta lewat Photon dalam ukuran kecil (`?w=...&quality=75`).
+  Masing-masing punya URL cadangan (host asli ↔ Photon) sebelum jatuh ke cover bertema.
+- Service Worker v4 tidak lagi menyimpan gambar cross-origin yang *opaque* — respons
+  error 403/429 sebelumnya bisa tersimpan permanen dan membuat poster tampak rusak.
+- Placeholder gradien instan (tanpa spinner/retry delay) membuat kartu tidak terlihat
+  kosong saat memuat, dan `onLoad` dicek ulang lewat `img.complete` agar gambar dari
+  cache tidak tertahan transparan.
 
 ---
 ## 🚀 Cara Menjalankan Secara Lokal (Development)
