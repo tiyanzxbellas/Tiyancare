@@ -74,16 +74,25 @@ export const ExtractorTool: React.FC = () => {
               title: 'Ekstraksi Selesai!',
               message: `Berhasil mendapatkan ${res.job.embedLinks.length} stream embed.`,
             });
-          } else if (res.job.status === 'failed' || attempts > 20) {
+          } else if (res.job.status === 'failed') {
             clearInterval(interval);
             setLoading(false);
-            if (res.job.status === 'failed') {
-              addToast({
-                type: 'error',
-                title: 'Ekstraksi Gagal',
-                message: 'Server scraper tidak dapat mengekstrak tautan ini.',
-              });
-            }
+            addToast({
+              type: 'error',
+              title: 'Ekstraksi Gagal',
+              message: res.job.error
+                ? `Server scraper menolak permintaan (${res.job.error}). Coba lagi nanti.`
+                : 'Server scraper tidak dapat mengekstrak tautan ini.',
+            });
+          } else if (attempts > 20) {
+            clearInterval(interval);
+            setLoading(false);
+            addToast({
+              type: 'error',
+              title: 'Ekstraksi Timeout',
+              message:
+                'Server ekstraksi tidak mengirim hasil setelah 50 detik. Server NekoPoi kemungkinan memblokir scraper (403).',
+            });
           }
         }
       } catch {

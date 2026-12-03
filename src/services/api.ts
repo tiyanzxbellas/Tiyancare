@@ -679,15 +679,79 @@ export const api = {
 
   getJobById: async (jobId: string): Promise<{ success: boolean; job?: JobItem; message?: string }> => {
     const baseUrl = getApiBaseUrl();
+    let single: any = null;
+
     try {
       const res = await fetch(`${baseUrl}/api/job/${encodeURIComponent(jobId)}`, {
         headers: { Accept: 'application/json' },
       });
-      if (!res.ok) return { success: false, message: `Job tidak ditemukan (${res.status}).` };
-      return await res.json();
+      if (res.ok) single = await res.json();
     } catch {
-      return { success: false, message: 'Server job tidak dapat dihubungi.' };
+      // fall through to the jobs list
     }
+
+    const singleJob = single?.job;
+    if (singleJob && (singleJob.embedLinks?.length > 0 || singleJob.status === 'failed')) {
+      return single;
+    }
+
+    // The single-job endpoint can stay stuck on "processing" even after the
+    // background worker has finished (and failed with e.g. "Status: 403").
+    // `/api/jobs` carries the authoritative status + error, so consult it.
+    try {
+      const res = await fetch(`${baseUrl}/api/jobs`, {
+        headers: { Accept: 'application/json' },
+      });
+      if (res.ok) {
+        const list = await res.json();
+        const match: any = Array.isArray(list?.jobs)
+          ? list.jobs.find((job: any) => job.id === jobId)
+          : null;
+
+        if (match) {
+          const embedLinks: string[] = Array.isArray(match?.data?.embedLinks)
+            ? match.data.embedLinks
+            : Array.isArray(match?.embedLinks)
+            ? match.embedLinks
+            : [];
+          const isDone = match.status === 'completed' || match.status === 'failed';
+          const isFailed =
+            match.status === 'failed' ||
+            match?.data?.success === false ||
+            (isDone && embedLinks.length === 0);
+          const errorMessage = match?.data?.error || match?.error;
+
+          if (isDone) {
+            return {
+              success: !isFailed,
+              job: {
+                id: jobId,
+                status: isFailed ? 'failed' : 'completed',
+                url: singleJob?.url || match?.data?.url || match?.url || '',
+                embedLinks,
+                error: errorMessage,
+              },
+              message: errorMessage,
+            };
+          }
+
+          return {
+            success: true,
+            job: {
+              id: jobId,
+              status: match.status || 'processing',
+              url: singleJob?.url || match?.data?.url || match?.url || '',
+              embedLinks,
+            },
+          };
+        }
+      }
+    } catch {
+      // ignore and fall back to the single-job response
+    }
+
+    if (single) return single;
+    return { success: false, message: 'Server job tidak dapat dihubungi.' };
   },
 
   getHentaiDirectory: async (): Promise<HentaiDirectoryItem[]> => {

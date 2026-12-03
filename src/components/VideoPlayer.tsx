@@ -22,6 +22,10 @@ interface VideoPlayerProps {
   onSelectStream?: (index: number) => void;
   onExtractStream?: () => void;
   isExtracting?: boolean;
+  /** Error / reason shown when automatic extraction failed. */
+  extractError?: string | null;
+  /** Original post URL, offered as a manual fallback link. */
+  sourceUrl?: string | null;
 }
 
 export const VideoPlayer: React.FC<VideoPlayerProps> = ({
@@ -33,6 +37,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   onSelectStream,
   onExtractStream,
   isExtracting = false,
+  extractError = null,
+  sourceUrl = null,
 }) => {
   const { addToast } = useApp();
   const playerContainerRef = useRef<HTMLDivElement>(null);
@@ -223,21 +229,43 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           <Tv className="w-8 h-8" />
         </div>
         <div>
-          <h3 className="text-base font-bold text-white">Server Video Belum Dipilih</h3>
-          <p className="text-xs text-slate-400 mt-1 max-w-md">
-            Silakan pilih salah satu server streaming di bawah atau klik tombol Ekstraksi Otomatis.
+          <h3 className="text-base font-bold text-white">Server Video Belum Tersedia</h3>
+          <p className="text-xs text-slate-400 mt-1 max-w-md mx-auto">
+            Link video diambil langsung dari server NekoPoi. Klik tombol di bawah untuk mencoba
+            mengambil ulang, atau buka halaman sumbernya secara manual.
           </p>
         </div>
-        {onExtractStream && (
-          <button
-            onClick={onExtractStream}
-            disabled={isExtracting}
-            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-brand-rose to-brand-purple text-white text-xs font-bold shadow-lg shadow-brand-rose/25 hover:scale-105 transition-all disabled:opacity-50"
-          >
-            <Zap className="w-4 h-4 fill-white" />
-            {isExtracting ? 'Mengekstrak Video...' : 'Ekstrak Video Otomatis'}
-          </button>
+
+        {extractError && (
+          <div className="max-w-md w-full text-xs text-rose-200 bg-rose-950/40 border border-rose-800/60 rounded-xl px-3 py-2.5 leading-relaxed">
+            {extractError}
+          </div>
         )}
+
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          {onExtractStream && (
+            <button
+              onClick={onExtractStream}
+              disabled={isExtracting}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-brand-rose to-brand-purple text-white text-xs font-bold shadow-lg shadow-brand-rose/25 hover:scale-105 transition-all disabled:opacity-50"
+            >
+              <Zap className="w-4 h-4 fill-white" />
+              {isExtracting ? 'Mengekstrak Video...' : 'Ekstrak Video Otomatis'}
+            </button>
+          )}
+
+          {sourceUrl && (
+            <a
+              href={sourceUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-dark-850 hover:bg-dark-800 text-slate-200 hover:text-white border border-slate-700 text-xs font-bold transition-all"
+            >
+              <ExternalLink className="w-4 h-4" />
+              Buka di NekoPoi
+            </a>
+          )}
+        </div>
       </div>
     );
   }
