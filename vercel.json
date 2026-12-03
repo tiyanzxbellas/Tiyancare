@@ -10,7 +10,7 @@
       "destination": "https://doujin.desu.xxx/api/$1"
     },
     {
-      "source": "/(.*)",
+      "source": "/((?!api/).*)",
       "destination": "/index.html"
     }
   ],

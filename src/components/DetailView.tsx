@@ -25,7 +25,12 @@ import { DetailData, EpisodeItem, DownloadGroup } from '../types/api';
 import { ImageWithFallback } from './ImageWithFallback';
 import { VideoPlayer } from './VideoPlayer';
 import { cleanTitle } from '../utils/parser';
-import { scrapeEmbedStreams, getLastScrapeError, ScrapedStream } from '../utils/scrapeEmbed';
+import {
+  scrapeEmbedStreams,
+  getLastScrapeError,
+  getLastScrapeDebug,
+  ScrapedStream,
+} from '../utils/scrapeEmbed';
 
 /** Normalise a stream URL so duplicates with http/https or trailing slashes collapse. */
 const streamKey = (url: string): string =>
@@ -69,6 +74,7 @@ export const DetailView: React.FC = () => {
   const [extracting, setExtracting] = useState<boolean>(false);
   const [extractedLinks, setExtractedLinks] = useState<string[]>([]);
   const [extractError, setExtractError] = useState<string | null>(null);
+  const [extractDebug, setExtractDebug] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   /**
@@ -77,14 +83,17 @@ export const DetailView: React.FC = () => {
    * when the public extraction API is blocked by the upstream host (403) or
    * when NekoPoi replaced the video/server links.
    */
-  const tryLiveScrape = useCallback(async (pageUrl: string, force: boolean): Promise<ScrapedStream[]> => {
-    const streams = await scrapeEmbedStreams(pageUrl, { force });
-    if (streams.length > 0) {
-      const urls = streams.map((stream) => stream.url);
-      setExtractedLinks((prev) => mergeStreamLinks(prev, urls));
-    }
-    return streams;
-  }, []);
+  const tryLiveScrape = useCallback(
+    async (pageUrl: string, force: boolean, title: string): Promise<ScrapedStream[]> => {
+      const streams = await scrapeEmbedStreams(pageUrl, { force, title });
+      if (streams.length > 0) {
+        const urls = streams.map((stream) => stream.url);
+        setExtractedLinks((prev) => mergeStreamLinks(prev, urls));
+      }
+      return streams;
+    },
+    []
+  );
 
   // Load detail whenever activeDetailUrl changes
   const loadDetail = useCallback(async (url: string) => {
@@ -92,6 +101,7 @@ export const DetailView: React.FC = () => {
     setError(null);
     setExtractedLinks([]);
     setExtractError(null);
+    setExtractDebug([]);
     try {
       const data = await api.getDetail(url);
       setDetail(data);
@@ -130,7 +140,7 @@ export const DetailView: React.FC = () => {
       // page ourselves so the player is not left empty.
       if (!hasStreams) {
         const pageUrl = (data.episodes && data.episodes.length > 0 ? data.episodes[0].link : data.url) || url;
-        tryLiveScrape(pageUrl, false)
+        tryLiveScrape(pageUrl, false, data.title)
           .then((streams) => {
             if (streams.length > 0) {
               addToast({
@@ -191,7 +201,7 @@ export const DetailView: React.FC = () => {
       });
 
       if (!epData.streamLinks || epData.streamLinks.length === 0) {
-        tryLiveScrape(ep.link, false).catch(() => {
+        tryLiveScrape(ep.link, false, ep.title).catch(() => {
           // Silent fallback; the extract button stays available.
         });
       }
@@ -227,16 +237,18 @@ export const DetailView: React.FC = () => {
       //    the datacenter-IP block (403) and does not depend on the page markup.
       let liveStreams: ScrapedStream[] = [];
       try {
-        liveStreams = await tryLiveScrape(targetUrl, true);
+        liveStreams = await tryLiveScrape(targetUrl, true, detail?.title || '');
       } catch {
         liveStreams = [];
       }
 
       if (liveStreams.length === 0) {
         scrapeReason = getLastScrapeError();
+        setExtractDebug(getLastScrapeDebug());
       }
 
       if (liveStreams.length > 0) {
+        setExtractDebug([]);
         addToast({
           type: 'success',
           title: 'Link Video Ditemukan!',
@@ -445,6 +457,7 @@ export const DetailView: React.FC = () => {
               onExtractStream={handleStartExtract}
               isExtracting={extracting}
               extractError={extractError}
+              extractDebug={extractDebug}
               sourceUrl={detail.url || activeDetailUrl}
             />
           </div>

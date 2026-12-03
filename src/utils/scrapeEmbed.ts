@@ -97,8 +97,32 @@ const inFlight = new Map<string, Promise<ScrapedStream[]>>();
 /** Last failure reason, surfaced in the player UI for troubleshooting. */
 let lastError: string | null = null;
 
+/** Step-by-step trail of the last scrape, shown in the player error box. */
+let debugLog: string[] = [];
+
 export function getLastScrapeError(): string | null {
   return lastError;
+}
+
+export function getLastScrapeDebug(): string[] {
+  return [...debugLog];
+}
+
+function logStep(line: string): void {
+  if (debugLog.length < 16) debugLog.push(line);
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : 'gagal';
+}
+
+/** Strip site decorations from a title before using it as a search key. */
+function cleanSearchQuery(raw: string): string {
+  return raw
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\b(subtitle indonesia|sub indo|subtitle|batch|uncensored)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 /* ------------------------------------------------------------------ cache */
@@ -367,6 +391,7 @@ async function getApiNamespace(forceRefresh = false): Promise<string | null> {
 
 /** WordPress post id for a NekoPoi post slug (exact match). */
 async function getPostIdsBySlug(slug: string): Promise<number[]> {
+  if (!slug) return [];
   const data = (await fetchJson(
     `${ORIGIN}/wp-json/wp/v2/posts?slug=${encodeURIComponent(slug)}&_fields=id`
   )) as Array<{ id?: number }> | null;
@@ -375,12 +400,35 @@ async function getPostIdsBySlug(slug: string): Promise<number[]> {
   return data.map((item) => item?.id).filter((id): id is number => typeof id === 'number');
 }
 
+interface ApiSearchItem {
+  id?: number;
+  title?: string;
+  type?: string;
+}
+
 /**
- * `/hentai/<slug>/` and `/jav/<slug>/` are *series* pages, not posts: they have
- * no post id and no stream of their own. Their episodes are separate posts
- * (`<slug>-episode-2`, `<slug>-subtitle-indonesia-episode-1`, ...), so when the
- * exact slug is not a post, search WP REST for the newest episodes of the
- * series and use those.
+ * NekoPoi's own search endpoint (`/<ns>/api/search?q=`). Unlike the WP search
+ * it matches titles, returns the post id directly and marks the entry type
+ * (`post` = episode/video, `hentai` = series without stream).
+ */
+async function apiSearchItems(query: string): Promise<ApiSearchItem[]> {
+  if (!query.trim()) return [];
+
+  const namespace = await getApiNamespace();
+  if (!namespace) return [];
+
+  const data = (await fetchJson(
+    `${ORIGIN}/wp-json/${namespace}/search?q=${encodeURIComponent(query.trim())}`
+  )) as { result?: unknown } | null;
+
+  const items = Array.isArray(data?.result) ? (data.result as ApiSearchItem[]) : [];
+  return items.filter((item) => typeof item?.id === 'number');
+}
+
+/**
+ * `/hentai/<slug>/` and `/jav/<slug>/` are *series* pages: they have no post id
+ * of their own (`post2?id=<seriesId>` returns `stream: []`), so the stream has
+ * to come from one of their episode posts.
  */
 async function getSeriesEpisodeIds(slug: string): Promise<number[]> {
   const words = slug.replace(/-/g, ' ').trim();
@@ -396,32 +444,180 @@ async function getSeriesEpisodeIds(slug: string): Promise<number[]> {
   const base = slug.toLowerCase();
   const head = base.split('-').slice(0, 3).join('-');
 
-  const related = data.filter((post) => {
-    const postSlug = typeof post?.slug === 'string' ? post.slug.toLowerCase() : '';
-    return postSlug.includes(base) || (head.length > 3 && postSlug.includes(head));
-  });
-
-  return related
+  return data
+    .filter((post) => {
+      const postSlug = typeof post?.slug === 'string' ? post.slug.toLowerCase() : '';
+      return postSlug.includes(base) || (head.length > 3 && postSlug.includes(head));
+    })
     .map((post) => post.id)
     .filter((id): id is number => typeof id === 'number')
     .slice(0, 4);
 }
 
-/** All post ids worth trying for a page URL, newest first. */
-async function getPostCandidates(pageUrl: string): Promise<number[]> {
-  const slug = slugFromPageUrl(pageUrl);
-  if (!slug) return [];
+/**
+ * Read the series page and follow its episode links (`...-episode-6-...`) to
+ * get post ids. Used when search endpoints cannot match the series.
+ */
+async function getEpisodeIdsFromSeriesPage(pageUrl: string): Promise<number[]> {
+  const html = await fetchPageHtml(pageUrl);
+  if (!html) return [];
 
-  const exact = await getPostIdsBySlug(slug);
-  if (exact.length > 0) return exact;
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  const slugs: string[] = [];
 
-  return getSeriesEpisodeIds(slug);
+  doc.querySelectorAll('.episodelist a[href], .episodelist li a[href], a[href]').forEach((node) => {
+    const url = normalizeUrl(node.getAttribute('href'), pageUrl);
+    if (!url) return;
+    if (!/episode[-_]?\d+/i.test(url)) return;
+
+    const episodeSlug = slugFromPageUrl(url);
+    if (episodeSlug && !slugs.includes(episodeSlug)) slugs.push(episodeSlug);
+  });
+
+  // Episode lists are chronological, so the newest entries are at the end.
+  const ids: number[] = [];
+  for (const episodeSlug of slugs.slice(-3).reverse()) {
+    const found = await getPostIdsBySlug(episodeSlug);
+    found.forEach((id) => {
+      if (!ids.includes(id)) ids.push(id);
+    });
+    if (ids.length > 0) break;
+  }
+
+  return ids;
+}
+
+interface ServerProxyStream {
+  url?: string;
+  label?: string;
+}
+
+/**
+ * Try the app's own `/api/streams` serverless endpoint first. It resolves the
+ * stream server-side, so the player keeps working even when the user's browser
+ * cannot reach `nekopoi.care` (ISP/DNS block) and no CORS proxy answers.
+ */
+async function fetchFromSiteProxy(pageUrl: string, title: string): Promise<ScrapedStream[]> {
+  if (typeof window === 'undefined') return [];
+
+  const endpoint = `/api/streams?url=${encodeURIComponent(pageUrl)}&title=${encodeURIComponent(title)}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+
+  try {
+    const response = await fetch(endpoint, {
+      signal: controller.signal,
+      cache: 'no-store',
+      headers: { Accept: 'application/json' },
+    });
+
+    if (!response.ok) {
+      logStep(`server proxy → HTTP ${response.status}`);
+      return [];
+    }
+
+    const text = await response.text();
+    // On plain static hosting / dev the route does not exist and the SPA HTML
+    // is returned instead — treat that as "no proxy".
+    if (!text.trim().startsWith('{')) {
+      logStep('server proxy → tidak tersedia');
+      return [];
+    }
+
+    const json = JSON.parse(text) as { streams?: ServerProxyStream[]; debug?: string[] };
+    (json.debug || []).slice(0, 8).forEach((line) => logStep(`server: ${line}`));
+
+    const items = Array.isArray(json.streams) ? json.streams : [];
+    const streams: ScrapedStream[] = [];
+
+    items.forEach((item) => {
+      const url = normalizeUrl(item?.url, ORIGIN);
+      if (!url) return;
+      const host = hostOf(url);
+      streams.push({
+        url,
+        host,
+        quality: null,
+        label: item?.label || prettyHost(host, streams.length),
+      });
+    });
+
+    logStep(`server proxy → ${streams.length} stream`);
+    return streams;
+  } catch {
+    logStep('server proxy → gagal');
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** All post ids worth trying for a page, newest first. */
+async function getPostCandidates(pageUrl: string, title = ''): Promise<number[]> {
+  const slug = slugFromPageUrl(pageUrl) || '';
+  const ids: number[] = [];
+  const add = (id?: number) => {
+    if (typeof id === 'number' && !ids.includes(id)) ids.push(id);
+  };
+
+  // 1) The URL itself is a post (JAV release / single episode).
+  try {
+    const exact = await getPostIdsBySlug(slug);
+    logStep(`slug "${slug}" → ${exact.length} post`);
+    exact.forEach(add);
+    if (ids.length > 0) return ids;
+  } catch (error) {
+    logStep(`slug "${slug}" gagal: ${errorText(error)}`);
+  }
+
+  // 2) Series page: use NekoPoi's own title search (returns post ids directly).
+  const queries: string[] = [];
+  const cleanTitle = cleanSearchQuery(title);
+  const slugWords = slug.replace(/-/g, ' ').trim();
+  if (cleanTitle) queries.push(cleanTitle);
+  if (slugWords && slugWords.toLowerCase() !== cleanTitle.toLowerCase()) queries.push(slugWords);
+
+  for (const query of queries) {
+    try {
+      const items = await apiSearchItems(query);
+      const posts = items.filter((item) => item.type === 'post');
+      logStep(`search "${query}" → ${items.length} hasil, ${posts.length} post`);
+      posts.slice(0, 5).forEach((item) => add(item.id));
+    } catch (error) {
+      logStep(`search "${query}" gagal: ${errorText(error)}`);
+    }
+    if (ids.length > 0) return ids.slice(0, 6);
+  }
+
+  // 3) WordPress REST search on the slug words.
+  try {
+    const restIds = await getSeriesEpisodeIds(slug);
+    logStep(`wp search → ${restIds.length} post`);
+    restIds.forEach(add);
+    if (ids.length > 0) return ids.slice(0, 6);
+  } catch (error) {
+    logStep(`wp search gagal: ${errorText(error)}`);
+  }
+
+  // 4) Read the series page and follow its episode links.
+  try {
+    const episodeIds = await getEpisodeIdsFromSeriesPage(pageUrl);
+    logStep(`daftar episode → ${episodeIds.length} post`);
+    episodeIds.forEach(add);
+  } catch (error) {
+    logStep(`daftar episode gagal: ${errorText(error)}`);
+  }
+
+  return ids.slice(0, 6);
 }
 
 /** Ask NekoPoi's API for the stream list of one post id. */
 async function fetchStreamsForPostId(postId: number): Promise<ScrapedStream[]> {
   let namespace = await getApiNamespace();
-  if (!namespace) return [];
+  if (!namespace) {
+    logStep('namespace API tidak ditemukan');
+    return [];
+  }
 
   const request = async (ns: string) =>
     (await fetchJson(`${ORIGIN}/wp-json/${ns}/post2?id=${postId}`)) as
@@ -441,6 +637,7 @@ async function fetchStreamsForPostId(postId: number): Promise<ScrapedStream[]> {
     lastError = payload?.error
       ? `API NekoPoi: ${payload.error}`
       : 'API NekoPoi tidak mengembalikan data stream.';
+    logStep(`post2?id=${postId} → error`);
     return [];
   }
 
@@ -471,6 +668,7 @@ async function fetchStreamsForPostId(postId: number): Promise<ScrapedStream[]> {
     result.push(makeStream(url, rawLink, result.length));
   });
 
+  logStep(`post2?id=${postId} → ${result.length} stream`);
   return result;
 }
 
@@ -479,12 +677,12 @@ async function fetchStreamsForPostId(postId: number): Promise<ScrapedStream[]> {
  * This is the endpoint the site's player uses, so it always reflects the
  * latest server/domain (playmogo, doodstream, streampoi, ...).
  */
-async function getStreamsFromApi(pageUrl: string): Promise<ScrapedStream[]> {
-  const candidates = await getPostCandidates(pageUrl);
+async function getStreamsFromApi(pageUrl: string, title = ''): Promise<ScrapedStream[]> {
+  const candidates = await getPostCandidates(pageUrl, title);
 
   if (candidates.length === 0) {
     lastError =
-      'Post & episode tidak ditemukan di WP REST (halaman ini mungkin belum punya episode, atau WP REST diblokir).';
+      'Tidak ada post/episode yang cocok dari slug maupun judul. Halaman mungkin belum punya episode.';
     return [];
   }
 
@@ -493,7 +691,7 @@ async function getStreamsFromApi(pageUrl: string): Promise<ScrapedStream[]> {
     if (streams.length > 0) return streams;
   }
 
-  if (!lastError) lastError = 'API NekoPoi tidak mengembalikan link stream untuk post ini.';
+  if (!lastError) lastError = 'Post ditemukan, tapi API NekoPoi tidak punya link stream untuk post itu.';
   return [];
 }
 
@@ -595,6 +793,8 @@ export async function fetchPageHtml(pageUrl: string, bypassProxyCache = false): 
 export interface ScrapeOptions {
   /** Ignore the cached result and re-read the source ("Scrape Ulang"). */
   force?: boolean;
+  /** Judul konten, dipakai untuk mencari episode kalau URL-nya halaman seri. */
+  title?: string;
 }
 
 /**
@@ -622,10 +822,23 @@ export async function scrapeEmbedStreams(
 
   const request = (async () => {
     lastError = null;
+    debugLog = [];
+    logStep(`halaman: ${target}`);
 
-    // 1) NekoPoi's own JSON API — the authoritative, JS-independent source.
+    // 1) Same-origin serverless resolver (most reliable: no CORS, no ISP block).
     try {
-      const apiStreams = await getStreamsFromApi(target);
+      const serverStreams = await fetchFromSiteProxy(target, options.title || '');
+      if (serverStreams.length > 0) {
+        writeCache(target, serverStreams);
+        return serverStreams;
+      }
+    } catch {
+      // Ignore and fall through to the browser-side resolution.
+    }
+
+    // 2) NekoPoi's own JSON API — the authoritative, JS-independent source.
+    try {
+      const apiStreams = await getStreamsFromApi(target, options.title || '');
       if (apiStreams.length > 0) {
         writeCache(target, apiStreams);
         return apiStreams;
@@ -634,7 +847,7 @@ export async function scrapeEmbedStreams(
       lastError = error instanceof Error ? error.message : 'Gagal menghubungi API NekoPoi.';
     }
 
-    // 2) Fallback: parse the page markup (older layouts / iframe embeds).
+    // 3) Fallback: parse the page markup (older layouts / iframe embeds).
     try {
       const html = await fetchPageHtml(target, Boolean(options.force));
       const markupStreams = parseStreamsFromHtml(html, target);

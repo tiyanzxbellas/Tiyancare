@@ -116,13 +116,23 @@ aplikasi mengambil link video **langsung dari API NekoPoi, dari browser pengguna
    player situs sendiri, jadi selalu berisi server/domain terbaru.
 4. URL embed itu diputar sebagai iframe oleh browser pengguna, bukan server
    scraper, sehingga tidak kena blokir IP (403).
+4b. Kalau judul/slug tidak ketemu sebagai post (halaman seri), episode dicari
+   lewat `/api/search?q=<judul>` milik NekoPoi (mengembalikan `id` + `type`),
+   lalu WP REST search, lalu daftar episode di HTML halaman seri.
+4c. Aplikasi juga punya endpoint sendiri `api/streams.ts` (Vercel function) yang
+   melakukan hal yang sama di server dan mengembalikan `{streams, debug}`. Klien
+   mencobanya lebih dulu, jadi tetap jalan walau browser tidak bisa menjangkau
+   `nekopoi.care` sama sekali. `vercel.json` mengecualikan `/api/*` dari
+   fallback SPA supaya fungsi ini tidak tertelan `index.html`.
 5. Fallback berlapis: kalau request langsung diblokir (CORS/ISP), semua request
    diulang lewat proxy CORS publik (`allorigins`, `codetabs`, `corsproxy`);
    kalau API JSON gagal, HTML halaman tetap diparse (`#nk-stream-N` iframe).
 6. Hasil disimpan di `localStorage` 30 menit per halaman. Tombol **Scrape Ulang**
    (empty-state & toolbar player) memaksa pembacaan baru tanpa cache.
-7. Job API (`/api/extract` + `/api/jobs`) tetap dipakai sebagai cadangan, dan
-   pesan gagalnya sekarang menyertakan alasan scrape (mis. namespace/ID/HTTP).
+7. Job API (`/api/extract` + `/api/jobs`) tetap dipakai sebagai cadangan.
+8. Saat gagal, kotak error di player menampilkan **Detail teknis** (langkah
+   slug → search → post2 → jumlah stream), jadi penyebabnya bisa langsung
+   dibaca tanpa membuka konsol.
 
 Catatan: kalau player embed tetap kosong, host video (Playmogo/DoodStream/
 Streampoi) mungkin diblokir Internet Positif di jaringan Anda — gunakan tombol
