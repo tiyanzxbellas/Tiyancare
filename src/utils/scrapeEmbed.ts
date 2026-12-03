@@ -365,54 +365,82 @@ async function getApiNamespace(forceRefresh = false): Promise<string | null> {
   return candidate;
 }
 
-/** WordPress post id for a NekoPoi post slug. */
-async function getPostId(slug: string): Promise<number | null> {
+/** WordPress post id for a NekoPoi post slug (exact match). */
+async function getPostIdsBySlug(slug: string): Promise<number[]> {
   const data = (await fetchJson(
     `${ORIGIN}/wp-json/wp/v2/posts?slug=${encodeURIComponent(slug)}&_fields=id`
   )) as Array<{ id?: number }> | null;
 
-  if (Array.isArray(data) && data.length > 0 && typeof data[0]?.id === 'number') {
-    return data[0].id;
-  }
-  return null;
+  if (!Array.isArray(data)) return [];
+  return data.map((item) => item?.id).filter((id): id is number => typeof id === 'number');
 }
 
 /**
- * Ask NekoPoi's own JSON API for the current stream list of a post.
- * This is the endpoint the site's player uses, so it always reflects the
- * latest server/domain (playmogo, doodstream, streampoi, ...).
+ * `/hentai/<slug>/` and `/jav/<slug>/` are *series* pages, not posts: they have
+ * no post id and no stream of their own. Their episodes are separate posts
+ * (`<slug>-episode-2`, `<slug>-subtitle-indonesia-episode-1`, ...), so when the
+ * exact slug is not a post, search WP REST for the newest episodes of the
+ * series and use those.
  */
-async function getStreamsFromApi(pageUrl: string): Promise<ScrapedStream[]> {
+async function getSeriesEpisodeIds(slug: string): Promise<number[]> {
+  const words = slug.replace(/-/g, ' ').trim();
+  if (!words) return [];
+
+  const data = (await fetchJson(
+    `${ORIGIN}/wp-json/wp/v2/posts?search=${encodeURIComponent(words)}` +
+      '&per_page=8&orderby=date&order=desc&_fields=id,slug'
+  )) as Array<{ id?: number; slug?: string }> | null;
+
+  if (!Array.isArray(data)) return [];
+
+  const base = slug.toLowerCase();
+  const head = base.split('-').slice(0, 3).join('-');
+
+  const related = data.filter((post) => {
+    const postSlug = typeof post?.slug === 'string' ? post.slug.toLowerCase() : '';
+    return postSlug.includes(base) || (head.length > 3 && postSlug.includes(head));
+  });
+
+  return related
+    .map((post) => post.id)
+    .filter((id): id is number => typeof id === 'number')
+    .slice(0, 4);
+}
+
+/** All post ids worth trying for a page URL, newest first. */
+async function getPostCandidates(pageUrl: string): Promise<number[]> {
   const slug = slugFromPageUrl(pageUrl);
   if (!slug) return [];
 
-  const postId = await getPostId(slug);
-  if (!postId) {
-    lastError = 'Post ID tidak ditemukan lewat WP REST (mungkin halaman seri, bukan episode).';
-    return [];
-  }
+  const exact = await getPostIdsBySlug(slug);
+  if (exact.length > 0) return exact;
 
+  return getSeriesEpisodeIds(slug);
+}
+
+/** Ask NekoPoi's API for the stream list of one post id. */
+async function fetchStreamsForPostId(postId: number): Promise<ScrapedStream[]> {
   let namespace = await getApiNamespace();
-  if (!namespace) {
-    lastError = 'Namespace API NekoPoi tidak ditemukan di /wp-json/.';
-    return [];
-  }
+  if (!namespace) return [];
 
-  let payload = (await fetchJson(
-    `${ORIGIN}/wp-json/${namespace}/post2?id=${postId}`
-  )) as { stream?: unknown; error?: string } | null;
+  const request = async (ns: string) =>
+    (await fetchJson(`${ORIGIN}/wp-json/${ns}/post2?id=${postId}`)) as
+      | { stream?: unknown; error?: string }
+      | null;
 
-  // Cached namespace can go stale when the site rotates its key.
+  let payload = await request(namespace);
+
+  // The cached namespace can go stale when the site rotates its key.
   if (!payload || payload.error) {
     namespace = await getApiNamespace(true);
     if (!namespace) return [];
-    payload = (await fetchJson(
-      `${ORIGIN}/wp-json/${namespace}/post2?id=${postId}`
-    )) as { stream?: unknown; error?: string } | null;
+    payload = await request(namespace);
   }
 
   if (!payload || payload.error) {
-    lastError = payload?.error ? `API NekoPoi: ${payload.error}` : 'API NekoPoi tidak mengembalikan data stream.';
+    lastError = payload?.error
+      ? `API NekoPoi: ${payload.error}`
+      : 'API NekoPoi tidak mengembalikan data stream.';
     return [];
   }
 
@@ -425,13 +453,15 @@ async function getStreamsFromApi(pageUrl: string): Promise<ScrapedStream[]> {
       typeof entry === 'string'
         ? entry
         : entry && typeof entry === 'object'
-        ? String((entry as { link?: unknown; url?: unknown; file?: unknown }).link
-            ?? (entry as { url?: unknown }).url
-            ?? (entry as { file?: unknown }).file
-            ?? '')
+        ? String(
+            (entry as { link?: unknown; url?: unknown; file?: unknown }).link ??
+              (entry as { url?: unknown }).url ??
+              (entry as { file?: unknown }).file ??
+              ''
+          )
         : '';
 
-    const url = normalizeUrl(rawLink, pageUrl);
+    const url = normalizeUrl(rawLink, ORIGIN);
     if (!url) return;
 
     const key = canonicalKey(url);
@@ -442,6 +472,29 @@ async function getStreamsFromApi(pageUrl: string): Promise<ScrapedStream[]> {
   });
 
   return result;
+}
+
+/**
+ * Ask NekoPoi's own JSON API for the current stream list of a page.
+ * This is the endpoint the site's player uses, so it always reflects the
+ * latest server/domain (playmogo, doodstream, streampoi, ...).
+ */
+async function getStreamsFromApi(pageUrl: string): Promise<ScrapedStream[]> {
+  const candidates = await getPostCandidates(pageUrl);
+
+  if (candidates.length === 0) {
+    lastError =
+      'Post & episode tidak ditemukan di WP REST (halaman ini mungkin belum punya episode, atau WP REST diblokir).';
+    return [];
+  }
+
+  for (const postId of candidates) {
+    const streams = await fetchStreamsForPostId(postId);
+    if (streams.length > 0) return streams;
+  }
+
+  if (!lastError) lastError = 'API NekoPoi tidak mengembalikan link stream untuk post ini.';
+  return [];
 }
 
 /* -------------------------------------------------------------- HTML path */
