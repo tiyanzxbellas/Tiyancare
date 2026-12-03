@@ -26,8 +26,12 @@ export interface RecentJavItem {
   date?: string;
 }
 
+export type ContentSource = 'live' | 'archive';
+
 export interface HomeData {
   currentPage: number;
+  /** Where the home sections came from. `archive` means the live scraper had no data. */
+  source?: ContentSource;
   recommended: HomeRecommendedItem[];
   recentHentai: RecentHentaiItem[];
   recentEpisodes: RecentEpisodeItem[];
@@ -71,6 +75,8 @@ export interface DownloadGroup {
 
 export interface DetailData {
   title: string;
+  /** `archive` marks local fallback data (live scraper returned nothing). */
+  source?: ContentSource;
   url: string;
   image: string;
   views?: string;

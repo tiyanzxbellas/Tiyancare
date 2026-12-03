@@ -57,6 +57,28 @@ const pdf = await doujindesuApi.pdf.download(chapterId); // Blob
 
 ---
 
+## 🩹 Mode Arsip Lokal (Fallback API)
+
+Server scraper upstream (`https://name-neko-api.vercel.app`) dapat mengembalikan
+`{"success": true, "data": null}` atau `data: []` untuk seluruh endpoint (mis. saat
+scraper NekoPoi diblokir/diubah). Aplikasi **tidak lagi menampilkan halaman kosong**:
+setiap endpoint jelajah otomatis memakai arsip yang dibundel di `src/data/` bila data
+live kosong atau gagal dihubungi.
+
+| Halaman | Sumber fallback |
+|---|---|
+| Beranda | `hentai_directory.json` (1.042 serial) + `jav_directory.json` (1.898 judul) |
+| Kategori | 5 kategori statis, isi dari arsip (Hentai/2D/3D/JAV/Cosplay) |
+| Genre & Studio | `all_genres.json`, `all_producers.json`, `hentai_directory.json` |
+| Direktori A-Z | `hentai_directory.json` + `jav_directory.json` |
+| Pencarian | Arsip hentai + JAV |
+| Jadwal | `upcoming_schedule.json` |
+| Detail | Metadata arsip (episode/stream diberikan label "Mode Arsip Lokal") |
+
+Data live selalu diprioritaskan saat tersedia. Jika API kembali normal, halaman otomatis
+menampilkan data live tanpa perubahan konfigurasi.
+
+---
 ## 🚀 Cara Menjalankan Secara Lokal (Development)
 
 1. **Install Dependensi:**

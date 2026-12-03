@@ -61,6 +61,20 @@ export const HomeView: React.FC = () => {
         loading={loading && !homeData}
       />
 
+      {/* Local archive notice (live scraper returned no data) */}
+      {homeData?.source === 'archive' && (
+        <div className="flex items-start gap-3 p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30">
+          <AlertCircle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+          <div className="text-xs leading-relaxed">
+            <p className="font-bold text-amber-300">Menampilkan Arsip Lokal</p>
+            <p className="text-amber-200/80">
+              Server scraper NekoPoi sedang tidak mengirim data terbaru, jadi beranda diisi dari
+              arsip NekoStream (1.042 serial + 1.898 judul JAV). Semua halaman tetap bisa dijelajahi.
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Error state */}
       {error && !homeData && (
         <div className="p-6 rounded-2xl bg-rose-950/40 border border-rose-800 text-center space-y-3">
