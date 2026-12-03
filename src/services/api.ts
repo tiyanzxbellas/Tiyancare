@@ -228,12 +228,23 @@ function buildLocalDetail(url: string): DetailData {
   };
 }
 
+/** Takes `count` items starting at `offset`, wrapping around when the archive ends. */
+function takeWrapped<T>(list: T[], offset: number, count: number): T[] {
+  if (list.length === 0) return [];
+  const start = ((offset % list.length) + list.length) % list.length;
+  const slice = list.slice(start, start + count);
+  if (slice.length < count) {
+    slice.push(...list.slice(0, count - slice.length));
+  }
+  return slice;
+}
+
 function buildLocalHome(page: number): HomeData {
   const safePage = Math.max(1, Math.floor(page) || 1);
   const perPage = 12;
   const offset = (safePage - 1) * perPage;
 
-  const recentHentai = HENTAI_BY_NEWEST.slice(offset, offset + perPage).map((item) => ({
+  const recentHentai = takeWrapped(HENTAI_BY_NEWEST, offset, perPage).map((item) => ({
     title: item.title,
     link: item.link,
     image: item.image,
@@ -250,15 +261,15 @@ function buildLocalHome(page: number): HomeData {
   }));
 
   const episodeStart = offset + perPage;
-  const recentEpisodes = HENTAI_BY_NEWEST.slice(episodeStart, episodeStart + 10).map((item) => ({
+  const recentEpisodes = takeWrapped(HENTAI_BY_NEWEST, episodeStart, 10).map((item) => ({
     title: item.title,
     link: item.link,
     image: item.image,
     date: item.status || undefined,
   }));
 
-  const javOffset = JAV_ARCHIVE.length > 0 ? (offset * 3) % JAV_ARCHIVE.length : 0;
-  const recentJav = JAV_ARCHIVE.slice(javOffset, javOffset + perPage).map((item) => ({
+  const javOffset = offset * 3;
+  const recentJav = takeWrapped(JAV_ARCHIVE, javOffset, perPage).map((item) => ({
     title: item.title,
     link: item.link,
     image: PLACEHOLDER_IMAGE,
