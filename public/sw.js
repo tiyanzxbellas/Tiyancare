@@ -1,69 +1,102 @@
-const CACHE_NAME = 'nekostream-cache-v2';
-const ASSETS_TO_CACHE = [
-  '/',
-  '/index.html',
-  '/icon.svg',
-  '/manifest.json'
-];
+const CACHE_VERSION = 'v3';
+const CORE_CACHE = `nekostream-core-${CACHE_VERSION}`;
+const IMAGE_CACHE = `nekostream-images-${CACHE_VERSION}`;
+const CORE_ASSETS = ['/', '/index.html', '/icon.svg', '/manifest.json'];
 
 // Install Event
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => {
-      return cache.addAll(ASSETS_TO_CACHE);
-    }).then(() => {
-      return self.skipWaiting();
-    })
+    caches
+      .open(CORE_CACHE)
+      .then((cache) => Promise.allSettled(CORE_ASSETS.map((asset) => cache.add(asset))))
+      .then(() => self.skipWaiting())
   );
 });
 
 // Activate Event
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((cacheNames) => {
-      return Promise.all(
-        cacheNames.map((cache) => {
-          if (cache !== CACHE_NAME) {
-            return caches.delete(cache);
-          }
-        })
-      );
-    }).then(() => {
-      return self.clients.claim();
-    })
+    caches
+      .keys()
+      .then((cacheNames) =>
+        Promise.all(
+          cacheNames.map((cache) => {
+            if (cache !== CORE_CACHE && cache !== IMAGE_CACHE) {
+              return caches.delete(cache);
+            }
+          })
+        )
+      )
+      .then(() => self.clients.claim())
   );
 });
 
 // Fetch Event
 self.addEventListener('fetch', (event) => {
-  // Only handle HTTP/HTTPS (ignore chrome-extension, etc.)
-  if (!event.request.url.startsWith('http')) return;
+  const request = event.request;
+  if (!request.url.startsWith('http')) return;
+  if (request.method !== 'GET') return;
 
-  // For API or video stream requests, use Network First or Network Only
-  if (event.request.url.includes('/api-proxy') || event.request.url.includes('name-neko-api.vercel.app')) {
+  // API calls stay network-only (with an offline cache fallback).
+  if (
+    request.url.includes('/api-proxy') ||
+    request.url.includes('name-neko-api.vercel.app') ||
+    request.url.includes('/api/')
+  ) {
+    event.respondWith(fetch(request).catch(() => caches.match(request)));
+    return;
+  }
+
+  // Artwork / thumbnails: cache-first, so repeat visits paint instantly.
+  if (request.destination === 'image') {
     event.respondWith(
-      fetch(event.request).catch(() => {
-        return caches.match(event.request);
+      caches.open(IMAGE_CACHE).then(async (cache) => {
+        const cached = await cache.match(request);
+        if (cached) return cached;
+        try {
+          const response = await fetch(request);
+          if (response && (response.ok || response.type === 'opaque')) {
+            cache.put(request, response.clone()).catch(() => {});
+          }
+          return response;
+        } catch (error) {
+          const fallback = await cache.match(request);
+          return fallback || Response.error();
+        }
       })
     );
     return;
   }
 
-  // Network-first falling back to cache for standard assets and html
+  // Pages: network-first so deployments are picked up immediately.
+  if (request.mode === 'navigate') {
+    event.respondWith(
+      fetch(request)
+        .then((response) => {
+          if (response && response.status === 200) {
+            const copy = response.clone();
+            caches.open(CORE_CACHE).then((cache) => cache.put(request, copy)).catch(() => {});
+          }
+          return response;
+        })
+        .catch(async () => (await caches.match(request)) || (await caches.match('/index.html')))
+    );
+    return;
+  }
+
+  // Same-origin static assets: stale-while-revalidate (hashed Vite bundles).
   event.respondWith(
-    fetch(event.request)
-      .then((response) => {
-        // If valid response, clone and cache it
-        if (response && response.status === 200 && response.type === 'basic') {
-          const responseToCache = response.clone();
-          caches.open(CACHE_NAME).then((cache) => {
-            cache.put(event.request, responseToCache);
-          });
-        }
-        return response;
-      })
-      .catch(() => {
-        return caches.match(event.request);
-      })
+    caches.open(CORE_CACHE).then(async (cache) => {
+      const cached = await cache.match(request);
+      const network = fetch(request)
+        .then((response) => {
+          if (response && response.status === 200) {
+            cache.put(request, response.clone()).catch(() => {});
+          }
+          return response;
+        })
+        .catch(() => cached);
+      return cached || network;
+    })
   );
 });

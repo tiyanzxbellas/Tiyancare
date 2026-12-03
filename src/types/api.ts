@@ -149,6 +149,13 @@ export interface JavDirectoryItem {
   link: string;
 }
 
+export interface JavRecentItem {
+  title: string;
+  link: string;
+  image: string;
+  date?: string;
+}
+
 export interface UpcomingScheduleItem {
   title: string;
   image: string;

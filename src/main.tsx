@@ -2,6 +2,7 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
 import { AppProvider } from './context/AppContext';
+import { prefetchArchive } from './services/api';
 import './index.css';
 
 // Prevent accidental double-tap zoom on iOS & Android browsers
@@ -68,3 +69,6 @@ ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
     </AppProvider>
   </React.StrictMode>,
 );
+
+// Warm the lazy archive chunks during idle time so browsing is instant later.
+prefetchArchive();

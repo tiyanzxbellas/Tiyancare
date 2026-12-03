@@ -195,6 +195,7 @@ export const DirectoryView: React.FC = () => {
                 <ImageWithFallback
                   src={item.image}
                   alt={item.title}
+                  requestWidth={360}
                   containerClassName="w-full h-full"
                   className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
                 />

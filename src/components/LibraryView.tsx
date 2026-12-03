@@ -123,6 +123,7 @@ export const LibraryView: React.FC = () => {
                       <ImageWithFallback
                         src={item.image}
                         alt={item.title}
+                        requestWidth={200}
                         containerClassName="w-full h-full"
                         className="w-full h-full object-cover"
                       />

@@ -64,6 +64,7 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({ items, loading = false }
           src={current.image}
           alt={title}
           priority={true}
+          requestWidth={1280}
           containerClassName="w-full h-full"
           className="w-full h-full object-cover object-center scale-105 opacity-40 md:opacity-50 transition-all duration-1000 group-hover:scale-110"
         />
@@ -143,6 +144,7 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({ items, loading = false }
               src={current.image}
               alt={title}
               priority={true}
+              requestWidth={480}
               containerClassName="w-full h-full"
               className="w-full h-full object-cover"
             />

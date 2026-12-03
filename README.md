@@ -67,7 +67,7 @@ live kosong atau gagal dihubungi.
 
 | Halaman | Sumber fallback |
 |---|---|
-| Beranda | `hentai_directory.json` (1.042 serial) + `jav_directory.json` (1.898 judul) |
+| Beranda | `home_feed.json` (60 serial terbaru) + `jav_recent.json` (12 poster JAV asli) |
 | Kategori | 5 kategori statis, isi dari arsip (Hentai/2D/3D/JAV/Cosplay) |
 | Genre & Studio | `all_genres.json`, `all_producers.json`, `hentai_directory.json` |
 | Direktori A-Z | `hentai_directory.json` + `jav_directory.json` |
@@ -77,6 +77,16 @@ live kosong atau gagal dihubungi.
 
 Data live selalu diprioritaskan saat tersedia. Jika API kembali normal, halaman otomatis
 menampilkan data live tanpa perubahan konfigurasi.
+
+### ⚡ Optimasi performa
+- `hentai_directory.json` dan `jav_directory.json` dimuat lewat **dynamic import** (chunk
+  terpisah + prefetch saat idle), sehingga bundle awal turun dari ~1,1 MB menjadi ~273 KB.
+- Gambar diminta lewat Photon CDN pada ukuran yang benar-benar dipakai
+  (`?w=...&quality=75`), bukan full-size artwork.
+- Service Worker menyimpan gambar dengan strategi *cache-first*, jadi kunjungan berikutnya
+  tampil instan.
+- `preconnect` ke `i0.wp.com` dan placeholder gradien instan (tanpa spinner/retry delay)
+  membuat kartu tidak terlihat kosong saat memuat.
 
 ---
 ## 🚀 Cara Menjalankan Secara Lokal (Development)
