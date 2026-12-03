@@ -69,11 +69,13 @@ async function getJson(target: string): Promise<unknown> {
 }
 
 function slugFromUrl(pageUrl: string): string {
-  const path = new URL(pageUrl).pathname.split('/').filter(Boolean);
+  const path = new URL(pageUrl).pathname
+    .split('/')
+    .filter(Boolean)
+    .filter((segment) => !/^\d+$/.test(segment))
+    .filter((segment) => !['feed', 'amp', 'page', 'print'].includes(segment.toLowerCase()));
   if (path.length === 0) return '';
-  const prefixes = new Set(['category', 'hentai', 'jav', 'genre', 'tag', 'page', 'author']);
-  const candidate = prefixes.has(path[0].toLowerCase()) && path.length > 1 ? path[1] : path[path.length - 1];
-  return candidate || '';
+  return path[path.length - 1].replace(/\.html?$/i, '');
 }
 
 function hostOf(url: string): string {
