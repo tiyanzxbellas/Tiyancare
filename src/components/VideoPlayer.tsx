@@ -232,8 +232,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         <div>
           <h3 className="text-base font-bold text-white">Server Video Belum Tersedia</h3>
           <p className="text-xs text-slate-400 mt-1 max-w-md mx-auto">
-            Link video dibaca langsung dari halaman NekoPoi (bukan dari server scraper). Tekan tombol
-            di bawah untuk scrape ulang halaman sumber dan mencari server yang masih aktif.
+            Link video diambil langsung dari API NekoPoi (bukan dari server scraper). Tekan tombol
+            di bawah untuk scrape ulang dan mencari server yang masih aktif.
           </p>
         </div>
 

@@ -98,27 +98,31 @@ menampilkan data live tanpa perubahan konfigurasi.
 
 Server scraper upstream sering menyelesaikan job ekstraksi dengan
 `{"success": false, "error": "Status: 403"}` karena Cloudflare/host video memblokir
-IP data center. Karena itu aplikasi sekarang **membaca ulang halaman NekoPoi
-sendiri dari browser pengguna** (client-side scrape) sebagai jalur utama:
+IP data center. Sejak akhir 2026 halaman post NekoPoi juga **tidak lagi memuat
+iframe player di HTML** — player dibangun dari API JSON internal situs. Karena itu
+aplikasi mengambil link video **langsung dari API NekoPoi, dari browser pengguna**
+(lihat `src/utils/scrapeEmbed.ts`):
 
-1. Saat detail dibuka dan server stream kosong, aplikasi otomatis mengambil HTML
-   halaman post lewat proxy CORS publik (`api.allorigins.win`, dengan fallback
-   `codetabs`/`corsproxy`) — lihat `src/utils/scrapeEmbed.ts`.
-2. HTML diparse: iframe player di `#nk-stream-1`, `#nk-stream-2`, `#nk-stream-3`
-   dan `.nk-player-frame` dibaca, plus fallback regex untuk URL embed yang
-   ditulis sebagai JSON (`https:\/\/host\/e\/id`) atau `//host/e/id`.
-3. Link hasil scrape langsung dipakai sebagai server di player (iframe embed
-   dimuat oleh browser pengguna, jadi tidak kena blokir IP server).
-4. Hasil disimpan di `localStorage` selama 30 menit per halaman. Tombol
-   **Scrape Ulang** (di empty-state maupun toolbar player) memaksa pembacaan
-   baru tanpa cache — berguna ketika NekoPoi mengganti domain/server video.
-5. Job API (`/api/extract` + `/api/jobs`) tetap dipakai sebagai cadangan kalau
-   halaman tidak memuat iframe yang bisa dibaca.
+1. `GET https://nekopoi.care/wp-json/wp/v2/posts?slug=<slug>&_fields=id`
+   → ID post (WordPress REST, mengizinkan CORS).
+2. Namespace API tema dibuat acak (mis. `F2fLJ.../api`) dan dirotasi, jadi
+   didaftar dari `https://nekopoi.care/wp-json/` (`namespaces`) lalu di-cache 6 jam.
+3. `GET https://nekopoi.care/wp-json/<namespace>/post2?id=<postId>`
+   → `{"stream":[{"link":"https://playmogo.com/e/..."}]}` — endpoint yang dipakai
+   player situs sendiri, jadi selalu berisi server/domain terbaru.
+4. URL embed itu diputar sebagai iframe oleh browser pengguna, bukan server
+   scraper, sehingga tidak kena blokir IP (403).
+5. Fallback berlapis: kalau request langsung diblokir (CORS/ISP), semua request
+   diulang lewat proxy CORS publik (`allorigins`, `codetabs`, `corsproxy`);
+   kalau API JSON gagal, HTML halaman tetap diparse (`#nk-stream-N` iframe).
+6. Hasil disimpan di `localStorage` 30 menit per halaman. Tombol **Scrape Ulang**
+   (empty-state & toolbar player) memaksa pembacaan baru tanpa cache.
+7. Job API (`/api/extract` + `/api/jobs`) tetap dipakai sebagai cadangan, dan
+   pesan gagalnya sekarang menyertakan alasan scrape (mis. namespace/ID/HTTP).
 
-Catatan: kalau player embed tetap kosong, host video (DoodStream/Streampoi/
-Playmogo) mungkin diblokir Internet Positif di jaringan Anda — gunakan tombol
-**Tab Baru** atau VPN. Tidak ada domain embed yang di-hardcode: semua link
-diambil dari HTML live, jadi pergantian domain server otomatis terikuti.
+Catatan: kalau player embed tetap kosong, host video (Playmogo/DoodStream/
+Streampoi) mungkin diblokir Internet Positif di jaringan Anda — gunakan tombol
+**Tab Baru** atau VPN. Tidak ada domain embed yang di-hardcode.
 
 ---
 
