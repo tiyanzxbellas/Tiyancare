@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="600" viewBox="0 0 400 600" role="img" aria-label="NekoStream">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1e1b2e"/>
+      <stop offset="55%" stop-color="#2a1730"/>
+      <stop offset="100%" stop-color="#120f1c"/>
+    </linearGradient>
+    <linearGradient id="a" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#f43f5e"/>
+      <stop offset="100%" stop-color="#a855f7"/>
+    </linearGradient>
+  </defs>
+  <rect width="400" height="600" fill="url(#g)"/>
+  <circle cx="200" cy="250" r="70" fill="none" stroke="url(#a)" stroke-width="3" opacity="0.7"/>
+  <path d="M175 215 L175 285 L240 250 Z" fill="url(#a)" opacity="0.9"/>
+  <text x="200" y="380" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="26" font-weight="800" fill="#e2e8f0">NekoStream</text>
+  <text x="200" y="412" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="15" fill="#94a3b8">Poster tidak tersedia</text>
+  <rect x="140" y="455" width="120" height="3" rx="1.5" fill="url(#a)" opacity="0.6"/>
+</svg>

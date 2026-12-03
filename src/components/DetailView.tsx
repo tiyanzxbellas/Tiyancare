@@ -292,6 +292,21 @@ export const DetailView: React.FC = () => {
       {/* Content Body */}
       {detail && (
         <div className="max-w-7xl mx-auto px-1 sm:px-4 lg:px-8 pt-2 sm:pt-4 space-y-6">
+          {/* Local archive notice (live scraper returned no data) */}
+          {detail.source === 'archive' && (
+            <div className="flex items-start gap-3 p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30">
+              <AlertCircle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+              <div className="text-xs leading-relaxed">
+                <p className="font-bold text-amber-300">Mode Arsip Lokal</p>
+                <p className="text-amber-200/80">
+                  Server scraper NekoPoi sedang tidak mengirim data, jadi metadata di bawah diambil
+                  dari arsip NekoStream. Daftar episode dan tautan streaming belum tersedia sampai
+                  server scraper kembali normal.
+                </p>
+              </div>
+            </div>
+          )}
+
           {/* Main Video Streaming Area (Rentang Penuh / 16:9 Melebar) */}
           <div className="w-full">
             <VideoPlayer
