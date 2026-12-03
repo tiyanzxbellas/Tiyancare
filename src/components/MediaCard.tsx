@@ -64,6 +64,7 @@ export const MediaCard: React.FC<MediaCardProps> = ({
         <ImageWithFallback
           src={image}
           alt={displayTitle || title}
+          requestWidth={360}
           containerClassName="w-full h-full"
           className="w-full h-full object-cover object-center group-hover:scale-105 transition-transform duration-500"
         />

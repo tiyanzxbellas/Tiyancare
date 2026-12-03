@@ -9,11 +9,12 @@ import {
   JobItem,
   HentaiDirectoryItem,
   JavDirectoryItem,
+  JavRecentItem,
   UpcomingScheduleItem,
 } from '../types/api';
 
-import hentaiDirectoryData from '../data/hentai_directory.json';
-import javDirectoryData from '../data/jav_directory.json';
+import homeFeedData from '../data/home_feed.json';
+import javRecentData from '../data/jav_recent.json';
 import upcomingScheduleData from '../data/upcoming_schedule.json';
 import allGenresData from '../data/all_genres.json';
 import allProducersData from '../data/all_producers.json';
@@ -28,8 +29,14 @@ const API_STORAGE_KEY = 'neko_api_base_url';
  * The live NekoPoi scraper (`name-neko-api.vercel.app`) currently answers every
  * endpoint with `{ success: true, data: null }` or `data: []`. Instead of
  * rendering blank pages, every browse endpoint below falls back to the bundled
- * A-Z archive (1.042 series + 1.898 JAV titles) that ships with the app.
- * Remote data always wins when it actually contains items.
+ * A-Z archive that ships with the app. Remote data always wins when it actually
+ * contains items.
+ *
+ * Performance notes:
+ *  - `home_feed.json` (60 newest series) is the only archive payload bundled in
+ *    the initial JS, so the first paint stays light.
+ *  - The full 1.042-series / 1.898-JAV catalogues are loaded with dynamic
+ *    imports only when a page actually needs them.
  */
 
 export function getApiBaseUrl(): string {
@@ -62,11 +69,47 @@ export function resetApiBaseUrl(): void {
 // Bundled archive helpers
 // ---------------------------------------------------------------------------
 
-const HENTAI_ARCHIVE = hentaiDirectoryData as HentaiDirectoryItem[];
-const JAV_ARCHIVE = javDirectoryData as JavDirectoryItem[];
+const HOME_FEED = homeFeedData as HentaiDirectoryItem[];
+const JAV_RECENT = javRecentData as JavRecentItem[];
 const UPCOMING_ARCHIVE = upcomingScheduleData as UpcomingScheduleItem[];
 
-const PLACEHOLDER_IMAGE = '/placeholder.svg';
+const JAV_RECENT_BY_LINK = new Map(JAV_RECENT.map((item) => [normalizeUrl(item.link), item]));
+
+let hentaiArchivePromise: Promise<HentaiDirectoryItem[]> | null = null;
+let javArchivePromise: Promise<JavDirectoryItem[]> | null = null;
+
+/** Lazily loads the full 1.042-series catalogue (separate JS chunk). */
+function loadHentaiArchive(): Promise<HentaiDirectoryItem[]> {
+  if (!hentaiArchivePromise) {
+    hentaiArchivePromise = import('../data/hentai_directory.json').then(
+      (module) => module.default as HentaiDirectoryItem[]
+    );
+  }
+  return hentaiArchivePromise;
+}
+
+/** Lazily loads the full 1.898-title JAV catalogue (separate JS chunk). */
+function loadJavArchive(): Promise<JavDirectoryItem[]> {
+  if (!javArchivePromise) {
+    javArchivePromise = import('../data/jav_directory.json').then(
+      (module) => module.default as JavDirectoryItem[]
+    );
+  }
+  return javArchivePromise;
+}
+
+/** Warms the lazy archive chunks once the app is idle. */
+export function prefetchArchive(): void {
+  const run = () => {
+    loadHentaiArchive().catch(() => {});
+    loadJavArchive().catch(() => {});
+  };
+  if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+    (window as unknown as { requestIdleCallback: (cb: () => void) => void }).requestIdleCallback(run);
+  } else {
+    setTimeout(run, 1200);
+  }
+}
 
 /** The five main categories, used when `/api/category` returns nothing. */
 const LOCAL_CATEGORIES: CategoryItem[] = [
@@ -81,6 +124,22 @@ function isNonEmptyList<T>(value: T[] | null | undefined): value is T[] {
   return Array.isArray(value) && value.length > 0;
 }
 
+/** Resolves with `null` instead of waiting forever on a dead upstream. */
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), ms);
+    promise
+      .then((value) => {
+        clearTimeout(timer);
+        resolve(value);
+      })
+      .catch(() => {
+        clearTimeout(timer);
+        resolve(null);
+      });
+  });
+}
+
 /** Extracts `YYYY/MM` from upload paths so the archive can be sorted newest-first. */
 function archiveMonthScore(item: HentaiDirectoryItem): number {
   const match = item.image?.match(/\/uploads\/(\d{4})\/(\d{2})\//);
@@ -88,7 +147,7 @@ function archiveMonthScore(item: HentaiDirectoryItem): number {
   return Number(match[1]) * 100 + Number(match[2]);
 }
 
-const HENTAI_BY_NEWEST = [...HENTAI_ARCHIVE].sort(
+const HOME_FEED_BY_NEWEST = [...HOME_FEED].sort(
   (a, b) => archiveMonthScore(b) - archiveMonthScore(a)
 );
 
@@ -116,10 +175,11 @@ function toMediaListItem(item: HentaiDirectoryItem): MediaListItem {
 }
 
 function javToMediaListItem(item: JavDirectoryItem): MediaListItem {
+  const recent = JAV_RECENT_BY_LINK.get(normalizeUrl(item.link));
   return {
     title: item.title,
     link: item.link,
-    image: PLACEHOLDER_IMAGE,
+    image: recent?.image || '',
     description: 'Tipe: JAV / Cosplay',
   };
 }
@@ -144,11 +204,14 @@ function titleFromUrl(url: string): string {
   }
 }
 
-function findArchiveEntry(url: string): HentaiDirectoryItem | null {
+function findArchiveEntry(
+  archive: HentaiDirectoryItem[],
+  url: string
+): HentaiDirectoryItem | null {
   const target = normalizeUrl(url);
   if (!target) return null;
 
-  const exact = HENTAI_ARCHIVE.find((item) => normalizeUrl(item.link) === target);
+  const exact = archive.find((item) => normalizeUrl(item.link) === target);
   if (exact) return exact;
 
   try {
@@ -157,8 +220,8 @@ function findArchiveEntry(url: string): HentaiDirectoryItem | null {
     if (queryTitle) {
       const needle = queryTitle.toLowerCase().trim();
       return (
-        HENTAI_ARCHIVE.find((item) => item.title.toLowerCase() === needle) ||
-        HENTAI_ARCHIVE.find((item) => item.title.toLowerCase().includes(needle)) ||
+        archive.find((item) => item.title.toLowerCase() === needle) ||
+        archive.find((item) => item.title.toLowerCase().includes(needle)) ||
         null
       );
     }
@@ -166,16 +229,31 @@ function findArchiveEntry(url: string): HentaiDirectoryItem | null {
     const segments = parsed.pathname.split('/').filter(Boolean);
     const slug = segments[segments.length - 1]?.toLowerCase();
     if (!slug) return null;
-    return (
-      HENTAI_ARCHIVE.find((item) => normalizeUrl(item.link).endsWith(`/${slug}`)) || null
-    );
+    return archive.find((item) => normalizeUrl(item.link).endsWith(`/${slug}`)) || null;
   } catch {
     return null;
   }
 }
 
-function buildLocalDetail(url: string): DetailData {
-  const entry = findArchiveEntry(url);
+async function buildLocalDetail(url: string): Promise<DetailData> {
+  // Fast path: recent JAV covers/titles are already in the initial bundle.
+  const recentJav = JAV_RECENT.find((item) => normalizeUrl(item.link) === normalizeUrl(url));
+  if (recentJav) {
+    return {
+      title: recentJav.title,
+      url: recentJav.link,
+      image: recentJav.image,
+      details: { Tipe: 'JAV / Cosplay' },
+      synopsis: recentJav.title,
+      episodes: [],
+      streamLinks: [],
+      downloadLinks: [],
+      source: 'archive',
+    };
+  }
+
+  const archive = await loadHentaiArchive();
+  const entry = findArchiveEntry(archive, url);
 
   if (entry) {
     const details: Record<string, string> = {
@@ -212,15 +290,12 @@ function buildLocalDetail(url: string): DetailData {
     };
   }
 
-  const javEntry = JAV_ARCHIVE.find((item) => normalizeUrl(item.link) === normalizeUrl(url));
-  const fallbackTitle = javEntry?.title || titleFromUrl(url);
-
   return {
-    title: fallbackTitle,
-    url: javEntry?.link || url,
-    image: PLACEHOLDER_IMAGE,
-    details: javEntry ? { Tipe: 'JAV / Cosplay' } : {},
-    synopsis: javEntry ? javEntry.title : null,
+    title: titleFromUrl(url),
+    url,
+    image: '',
+    details: {},
+    synopsis: null,
     episodes: [],
     streamLinks: [],
     downloadLinks: [],
@@ -244,15 +319,15 @@ function buildLocalHome(page: number): HomeData {
   const perPage = 12;
   const offset = (safePage - 1) * perPage;
 
-  const recentHentai = takeWrapped(HENTAI_BY_NEWEST, offset, perPage).map((item) => ({
+  const recentHentai = takeWrapped(HOME_FEED_BY_NEWEST, offset, perPage).map((item) => ({
     title: item.title,
     link: item.link,
     image: item.image,
     description: archiveDescription(item),
   }));
 
-  const rated = HENTAI_BY_NEWEST.filter((item) => Number(item.score) >= 7);
-  const recommendedPool = (rated.length >= 6 ? rated : HENTAI_BY_NEWEST).slice(0, 8);
+  const rated = HOME_FEED_BY_NEWEST.filter((item) => Number(item.score) >= 7);
+  const recommendedPool = (rated.length >= 6 ? rated : HOME_FEED_BY_NEWEST).slice(0, 8);
   const recommended = recommendedPool.map((item) => ({
     title: item.title,
     link: item.link,
@@ -261,7 +336,7 @@ function buildLocalHome(page: number): HomeData {
   }));
 
   const episodeStart = offset + perPage;
-  const recentEpisodes = takeWrapped(HENTAI_BY_NEWEST, episodeStart, 10).map((item) => ({
+  const recentEpisodes = takeWrapped(HOME_FEED_BY_NEWEST, episodeStart, 10).map((item) => ({
     title: item.title,
     link: item.link,
     image: item.image,
@@ -269,11 +344,11 @@ function buildLocalHome(page: number): HomeData {
   }));
 
   const javOffset = offset * 3;
-  const recentJav = takeWrapped(JAV_ARCHIVE, javOffset, perPage).map((item) => ({
+  const recentJav = takeWrapped(JAV_RECENT, javOffset, perPage).map((item) => ({
     title: item.title,
     link: item.link,
-    image: PLACEHOLDER_IMAGE,
-    date: 'JAV / Cosplay',
+    image: item.image,
+    date: item.date || 'JAV / Cosplay',
   }));
 
   return {
@@ -286,19 +361,26 @@ function buildLocalHome(page: number): HomeData {
   };
 }
 
-function buildLocalCategory(categoryUrl: string, limit = 60): MediaListItem[] {
+async function buildLocalCategory(categoryUrl: string, limit = 60): Promise<MediaListItem[]> {
   const take = Math.max(1, limit || 60);
   const slug = (categoryUrl || '').toLowerCase();
 
   if (slug.includes('jav')) {
-    let pool = JAV_ARCHIVE;
+    const archive = await loadJavArchive();
+    let pool: JavDirectoryItem[] = [
+      ...JAV_RECENT.map((item) => ({ title: item.title, link: item.link })),
+      ...archive.filter((item) => !JAV_RECENT_BY_LINK.has(normalizeUrl(item.link))),
+    ];
     if (slug.includes('cosplay')) {
       pool = pool.filter((item) => /cosplay/i.test(item.title));
     }
     return pool.slice(0, take).map(javToMediaListItem);
   }
 
-  let pool = HENTAI_BY_NEWEST;
+  const archive = await loadHentaiArchive();
+  const byNewest = [...archive].sort((a, b) => archiveMonthScore(b) - archiveMonthScore(a));
+
+  let pool = byNewest;
   if (slug.includes('2d')) {
     pool = pool.filter(
       (item) =>
@@ -313,7 +395,7 @@ function buildLocalCategory(categoryUrl: string, limit = 60): MediaListItem[] {
     );
   }
 
-  if (pool.length === 0) pool = HENTAI_BY_NEWEST;
+  if (pool.length === 0) pool = byNewest;
   return pool.slice(0, take).map(toMediaListItem);
 }
 
@@ -363,44 +445,36 @@ export const api = {
   // Core Scraper Endpoints
   getHome: async (page = 1): Promise<HomeData> => {
     const localHome = buildLocalHome(page);
+    const remote = await withTimeout(request<HomeData | null>(`/api/home?page=${page}`), 2200);
 
-    try {
-      const remote = await request<HomeData | null>(`/api/home?page=${page}`);
-      if (!remote || typeof remote !== 'object') return localHome;
+    if (!remote || typeof remote !== 'object') return localHome;
 
-      const hasLiveContent =
-        isNonEmptyList(remote.recentHentai) ||
-        isNonEmptyList(remote.recentEpisodes) ||
-        isNonEmptyList(remote.recentJav) ||
-        isNonEmptyList(remote.recommended);
+    const hasLiveContent =
+      isNonEmptyList(remote.recentHentai) ||
+      isNonEmptyList(remote.recentEpisodes) ||
+      isNonEmptyList(remote.recentJav) ||
+      isNonEmptyList(remote.recommended);
 
-      if (!hasLiveContent) return localHome;
+    if (!hasLiveContent) return localHome;
 
-      return {
-        currentPage: remote.currentPage || page,
-        recommended: isNonEmptyList(remote.recommended) ? remote.recommended : localHome.recommended,
-        recentHentai: isNonEmptyList(remote.recentHentai) ? remote.recentHentai : localHome.recentHentai,
-        recentEpisodes: isNonEmptyList(remote.recentEpisodes)
-          ? remote.recentEpisodes
-          : localHome.recentEpisodes,
-        recentJav: isNonEmptyList(remote.recentJav) ? remote.recentJav : localHome.recentJav,
-        source: 'live',
-      };
-    } catch {
-      return localHome;
-    }
+    return {
+      currentPage: remote.currentPage || page,
+      recommended: isNonEmptyList(remote.recommended) ? remote.recommended : localHome.recommended,
+      recentHentai: isNonEmptyList(remote.recentHentai) ? remote.recentHentai : localHome.recentHentai,
+      recentEpisodes: isNonEmptyList(remote.recentEpisodes)
+        ? remote.recentEpisodes
+        : localHome.recentEpisodes,
+      recentJav: isNonEmptyList(remote.recentJav) ? remote.recentJav : localHome.recentJav,
+      source: 'live',
+    };
   },
 
   getCategories: async (): Promise<CategoryItem[]> => {
     if (cachedCategories) return cachedCategories;
-    try {
-      const data = await request<CategoryItem[] | null>('/api/category');
-      if (isNonEmptyList(data)) {
-        cachedCategories = data;
-        return data;
-      }
-    } catch {
-      // fall back to the static category list
+    const data = await withTimeout(request<CategoryItem[] | null>('/api/category'), 2200);
+    if (isNonEmptyList(data)) {
+      cachedCategories = data;
+      return data;
     }
     cachedCategories = LOCAL_CATEGORIES;
     return LOCAL_CATEGORIES;
@@ -418,14 +492,11 @@ export const api = {
 
   getByCategory: async (categoryUrl: string, limit = 60): Promise<MediaListItem[]> => {
     const encodedUrl = encodeURIComponent(categoryUrl);
-    try {
-      const data = await request<MediaListItem[] | null>(
-        `/api/bycategory?url=${encodedUrl}&limit=${limit}`
-      );
-      if (isNonEmptyList(data)) return data;
-    } catch {
-      // fall through to the local archive
-    }
+    const data = await withTimeout(
+      request<MediaListItem[] | null>(`/api/bycategory?url=${encodedUrl}&limit=${limit}`),
+      2500
+    );
+    if (isNonEmptyList(data)) return data;
     return buildLocalCategory(categoryUrl, limit);
   },
 
@@ -439,8 +510,9 @@ export const api = {
     }
     const lowerQ = cleanGenre.toLowerCase();
 
-    // 1. Query full 1,042 A-Z archive
-    const directoryItems = (hentaiDirectoryData as HentaiDirectoryItem[]).filter((item) => {
+    // 1. Query full A-Z archive
+    const archive = await loadHentaiArchive();
+    const directoryItems = archive.filter((item) => {
       if (!item.genres || item.genres.length === 0) return false;
       return item.genres.some((g) => {
         const gl = g.toLowerCase().trim();
@@ -458,34 +530,21 @@ export const api = {
     const archiveMapped: MediaListItem[] = directoryItems.map(toMediaListItem);
 
     // 2. Fetch live remote API to catch any new releases
-    try {
-      const remoteUrl = genreNameOrUrl.startsWith('http')
-        ? genreNameOrUrl
-        : `https://nekopoi.care/genres/${encodeURIComponent(cleanGenre.toLowerCase().replace(/\s+/g, '-'))}/`;
-      const liveItems = await request<MediaListItem[] | null>(
-        `/api/bygenre?url=${encodeURIComponent(remoteUrl)}&limit=60`
-      );
+    const remoteUrl = genreNameOrUrl.startsWith('http')
+      ? genreNameOrUrl
+      : `https://nekopoi.care/genres/${encodeURIComponent(cleanGenre.toLowerCase().replace(/\s+/g, '-'))}/`;
 
-      if (isNonEmptyList(liveItems)) {
-        // Merge without duplicates
-        const existingLinks = new Set(archiveMapped.map((i) => i.link));
-        const newItems = liveItems.filter((i) => !existingLinks.has(i.link));
-        return [...newItems, ...archiveMapped];
-      }
-    } catch {
-      // Remote fetch fallback to search
-      try {
-        const searchItems = await request<MediaListItem[] | null>(
-          `/api/search?q=${encodeURIComponent(cleanGenre)}&limit=${limit || 60}`
-        );
-        if (isNonEmptyList(searchItems)) {
-          const existingLinks = new Set(archiveMapped.map((i) => i.link));
-          const newItems = searchItems.filter((i) => !existingLinks.has(i.link));
-          return [...newItems, ...archiveMapped];
-        }
-      } catch {
-        // ignore
-      }
+    const liveItems = await withTimeout(
+      request<MediaListItem[] | null>(
+        `/api/bygenre?url=${encodeURIComponent(remoteUrl)}&limit=60`
+      ),
+      2500
+    );
+
+    if (isNonEmptyList(liveItems)) {
+      const existingLinks = new Set(archiveMapped.map((i) => i.link));
+      const newItems = liveItems.filter((i) => !existingLinks.has(i.link));
+      return [...newItems, ...archiveMapped];
     }
 
     return archiveMapped;
@@ -494,35 +553,26 @@ export const api = {
   // Complete Producer / Studio Query: Queries ALL 1,042+ anime series by studio
   getByProducer: async (producerName: string): Promise<MediaListItem[]> => {
     const lowerP = producerName.toLowerCase().trim();
+    const archive = await loadHentaiArchive();
 
-    const directoryItems = HENTAI_ARCHIVE.filter((item) => {
+    const directoryItems = archive.filter((item) => {
       if (!item.producer) return false;
       return item.producer.toLowerCase().includes(lowerP);
     });
 
-    const archiveMapped: MediaListItem[] = directoryItems.map(toMediaListItem);
-
-    try {
-      const searchItems = await request<MediaListItem[] | null>(
-        `/api/search?q=${encodeURIComponent(producerName)}&limit=60`
-      );
-      if (isNonEmptyList(searchItems)) {
-        const existingLinks = new Set(archiveMapped.map((i) => i.link));
-        const newItems = searchItems.filter((i) => !existingLinks.has(i.link));
-        return [...newItems, ...archiveMapped];
-      }
-    } catch {
-      // ignore
-    }
-
-    return archiveMapped;
+    return directoryItems.map(toMediaListItem);
   },
 
   search: async (query: string, limit = 60): Promise<MediaListItem[]> => {
     const q = query.trim().toLowerCase();
 
     // 1. Search in full A-Z archive (series + JAV titles)
-    const archiveMatches = HENTAI_ARCHIVE.filter((item) => {
+    const [hentaiArchive, javArchive] = await Promise.all([
+      loadHentaiArchive(),
+      loadJavArchive(),
+    ]);
+
+    const archiveMatches = hentaiArchive.filter((item) => {
       return (
         item.title.toLowerCase().includes(q) ||
         item.japaneseTitle?.toLowerCase().includes(q) ||
@@ -531,7 +581,7 @@ export const api = {
       );
     });
 
-    const javMatches = JAV_ARCHIVE.filter((item) => item.title.toLowerCase().includes(q));
+    const javMatches = javArchive.filter((item) => item.title.toLowerCase().includes(q));
 
     const archiveMapped: MediaListItem[] = [
       ...archiveMatches.map(toMediaListItem),
@@ -539,18 +589,17 @@ export const api = {
     ];
 
     // 2. Also search in remote API
-    try {
-      const encodedQuery = encodeURIComponent(query.trim());
-      const remoteItems = await request<MediaListItem[] | null>(
-        `/api/search?q=${encodedQuery}&limit=${limit}`
-      );
-      if (isNonEmptyList(remoteItems)) {
-        const existing = new Set(remoteItems.map((r) => r.link));
-        const additional = archiveMapped.filter((a) => !existing.has(a.link));
-        return [...remoteItems, ...additional].slice(0, Math.max(limit, 60));
-      }
-    } catch {
-      // fallback
+    const remoteItems = await withTimeout(
+      request<MediaListItem[] | null>(
+        `/api/search?q=${encodeURIComponent(query.trim())}&limit=${limit}`
+      ),
+      2500
+    );
+
+    if (isNonEmptyList(remoteItems)) {
+      const existing = new Set(remoteItems.map((r) => r.link));
+      const additional = archiveMapped.filter((a) => !existing.has(a.link));
+      return [...remoteItems, ...additional].slice(0, Math.max(limit, 60));
     }
 
     return archiveMapped.slice(0, Math.max(limit, 60));
@@ -558,29 +607,25 @@ export const api = {
 
   getDetail: async (postUrl: string): Promise<DetailData> => {
     const encodedUrl = encodeURIComponent(postUrl);
-    try {
-      const data = await request<DetailData | null>(`/api/detail?url=${encodedUrl}`);
-      if (data && typeof data === 'object' && data.title) {
-        return { ...data, source: 'live' };
-      }
-    } catch {
-      // fall through to the local archive
+    const data = await withTimeout(
+      request<DetailData | null>(`/api/detail?url=${encodedUrl}`),
+      3500
+    );
+    if (data && typeof data === 'object' && data.title) {
+      return { ...data, source: 'live' };
     }
     return buildLocalDetail(postUrl);
   },
 
   getRandom: async (): Promise<DetailData> => {
-    // 50% chance to fetch live random API, 50% chance to pick from full 1,042 directory
+    // 50% chance to fetch live random API, 50% chance to pick from the archive
     if (Math.random() > 0.5) {
-      try {
-        const data = await request<DetailData | null>('/api/random');
-        if (data && data.url && data.title) return { ...data, source: 'live' };
-      } catch {
-        // fallback to random from directory
-      }
+      const data = await withTimeout(request<DetailData | null>('/api/random'), 2500);
+      if (data && data.url && data.title) return { ...data, source: 'live' };
     }
 
-    const pick = HENTAI_BY_NEWEST[Math.floor(Math.random() * HENTAI_BY_NEWEST.length)];
+    const archive = await loadHentaiArchive();
+    const pick = archive[Math.floor(Math.random() * archive.length)];
     if (!pick) {
       return buildLocalDetail('https://nekopoi.care/category/hentai/');
     }
@@ -588,12 +633,9 @@ export const api = {
   },
 
   getSchedule: async (): Promise<string[]> => {
-    try {
-      const data = await request<string[] | null>('/api/schedule');
-      if (isNonEmptyList(data)) return data;
-    } catch {
-      // fall back to the bundled schedule
-    }
+    const data = await withTimeout(request<string[] | null>('/api/schedule'), 2200);
+    if (isNonEmptyList(data)) return data;
+
     const local = UPCOMING_ARCHIVE.map((item) => item.title).slice(0, 12);
     return local.length > 0 ? local : ['Belum ada jadwal rilis terbaru'];
   },
@@ -649,14 +691,19 @@ export const api = {
   },
 
   getHentaiDirectory: async (): Promise<HentaiDirectoryItem[]> => {
-    return hentaiDirectoryData as HentaiDirectoryItem[];
+    return loadHentaiArchive();
   },
 
   getJavDirectory: async (): Promise<JavDirectoryItem[]> => {
-    return javDirectoryData as JavDirectoryItem[];
+    return loadJavArchive();
   },
 
   getUpcomingSchedule: async (): Promise<UpcomingScheduleItem[]> => {
     return upcomingScheduleData as UpcomingScheduleItem[];
+  },
+
+  // Latest JAV posts harvested from the upstream catalog (used when the scraper API is empty)
+  getJavRecent: async (): Promise<JavRecentItem[]> => {
+    return JAV_RECENT;
   },
 };
