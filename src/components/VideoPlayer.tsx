@@ -25,6 +25,8 @@ interface VideoPlayerProps {
   isExtracting?: boolean;
   /** Error / reason shown when automatic extraction failed. */
   extractError?: string | null;
+  /** Step-by-step trail of the last stream scrape (collapsible in the UI). */
+  extractDebug?: string[];
   /** Original post URL, offered as a manual fallback link. */
   sourceUrl?: string | null;
 }
@@ -39,6 +41,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   onExtractStream,
   isExtracting = false,
   extractError = null,
+  extractDebug = [],
   sourceUrl = null,
 }) => {
   const { addToast } = useApp();
@@ -238,8 +241,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </div>
 
         {extractError && (
-          <div className="max-w-md w-full text-xs text-rose-200 bg-rose-950/40 border border-rose-800/60 rounded-xl px-3 py-2.5 leading-relaxed">
-            {extractError}
+          <div className="max-w-md w-full text-xs text-rose-200 bg-rose-950/40 border border-rose-800/60 rounded-xl px-3 py-2.5 leading-relaxed space-y-2">
+            <p>{extractError}</p>
+            {extractDebug.length > 0 && (
+              <details className="text-left">
+                <summary className="cursor-pointer text-[11px] font-semibold text-rose-300/90 hover:text-rose-200">
+                  Detail teknis ({extractDebug.length} langkah)
+                </summary>
+                <pre className="mt-1.5 whitespace-pre-wrap break-words font-mono text-[10px] leading-relaxed text-rose-200/70 bg-black/30 rounded-lg p-2">
+                  {extractDebug.join('\n')}
+                </pre>
+              </details>
+            )}
           </div>
         )}
 
