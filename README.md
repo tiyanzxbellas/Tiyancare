@@ -81,9 +81,12 @@ menampilkan data live tanpa perubahan konfigurasi.
 ### ⚡ Optimasi performa
 - `hentai_directory.json` dan `jav_directory.json` dimuat lewat **dynamic import** (chunk
   terpisah + prefetch saat idle), sehingga bundle awal turun dari ~1,1 MB menjadi ~273 KB.
-- Thumbnail WordPress yang sudah kecil dimuat **langsung dari host asli**; artwork
-  full-size (cover JAV) diminta lewat Photon dalam ukuran kecil (`?w=...&quality=75`).
-  Masing-masing punya URL cadangan (host asli ↔ Photon) sebelum jatuh ke cover bertema.
+- Semua artwork NekoPoi dimuat lewat **Photon CDN** (edge cache global, ukuran
+  disesuaikan `?w=...&quality=75`); host asli hanya dipakai sebagai cadangan.
+  Memuat thumbnail langsung dari `nekopoi.care` membuat sebagian kartu menunggu
+  sangat lama karena browser menahan request gambar yang lambat sebelum `error`.
+- Overlay animasi loading (shimmer + sparkle berdenyut) tampil di atas gambar dan
+  otomatis hilang lewat `onLoad`, polling `img.complete`, atau *safety timeout* 10 detik.
 - Service Worker v4 tidak lagi menyimpan gambar cross-origin yang *opaque* — respons
   error 403/429 sebelumnya bisa tersimpan permanen dan membuat poster tampak rusak.
 - Placeholder gradien instan (tanpa spinner/retry delay) membuat kartu tidak terlihat
