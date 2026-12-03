@@ -25,7 +25,7 @@ import { DetailData, EpisodeItem, DownloadGroup } from '../types/api';
 import { ImageWithFallback } from './ImageWithFallback';
 import { VideoPlayer } from './VideoPlayer';
 import { cleanTitle } from '../utils/parser';
-import { scrapeEmbedStreams, ScrapedStream } from '../utils/scrapeEmbed';
+import { scrapeEmbedStreams, getLastScrapeError, ScrapedStream } from '../utils/scrapeEmbed';
 
 /** Normalise a stream URL so duplicates with http/https or trailing slashes collapse. */
 const streamKey = (url: string): string =>
@@ -219,16 +219,21 @@ export const DetailView: React.FC = () => {
       message: 'Mencari link server video terbaru langsung dari halaman sumber.',
     });
 
+    let scrapeReason: string | null = null;
+
     try {
-      // 1) Scrape the live page from the user's own browser. NekoPoi and the
-      //    embed hosts block the extraction API's datacenter IP (403), but the
-      //    post page itself is still readable — so we read the iframe players
-      //    ourselves instead of waiting for a job that fails.
+      // 1) Ask NekoPoi's own JSON API (the endpoint its player uses) for the
+      //    current stream list, directly from the user's browser. This bypasses
+      //    the datacenter-IP block (403) and does not depend on the page markup.
       let liveStreams: ScrapedStream[] = [];
       try {
         liveStreams = await tryLiveScrape(targetUrl, true);
       } catch {
         liveStreams = [];
+      }
+
+      if (liveStreams.length === 0) {
+        scrapeReason = getLastScrapeError();
       }
 
       if (liveStreams.length > 0) {
@@ -265,9 +270,11 @@ export const DetailView: React.FC = () => {
         return;
       }
 
+      const reasonSuffix = scrapeReason ? ` Detail: ${scrapeReason}` : '';
+
       if (!res.jobId) {
-        const message = res.message || 'Server ekstraksi tidak mengembalikan job.';
-        setExtractError(`${message} Halaman NekoPoi juga tidak memuat iframe player yang bisa dibaca.`);
+        const message = `${res.message || 'Server ekstraksi tidak mengembalikan job.'} API NekoPoi juga tidak memberi link stream.${reasonSuffix}`;
+        setExtractError(message);
         addToast({ type: 'error', title: 'Ekstraksi Gagal', message });
         return;
       }
@@ -294,16 +301,15 @@ export const DetailView: React.FC = () => {
         if (jobRes.job?.status === 'failed') {
           const reason = jobRes.job.error || jobRes.message;
           const message = reason
-            ? `Tidak ada iframe player yang bisa dibaca dari halaman NekoPoi, dan server scraper menolak permintaan (${reason}). Coba "Scrape Ulang" beberapa saat lagi, atau buka halaman NekoPoi langsung (beberapa server butuh VPN).`
-            : 'Tidak ada iframe player yang bisa dibaca dari halaman NekoPoi, dan server scraper gagal mengekstrak video ini. Coba "Scrape Ulang" atau buka halaman NekoPoi langsung.';
+            ? `Server scraper menolak permintaan (${reason}) dan API NekoPoi tidak mengembalikan link stream.${reasonSuffix} Coba "Scrape Ulang", atau buka halaman NekoPoi langsung (beberapa server butuh VPN).`
+            : `Server scraper gagal mengekstrak video ini dan API NekoPoi tidak mengembalikan link stream.${reasonSuffix} Coba "Scrape Ulang" atau buka halaman NekoPoi langsung.`;
           setExtractError(message);
           addToast({ type: 'error', title: 'Ekstraksi Gagal', message });
           return;
         }
       }
 
-      const timeoutMessage =
-        'Halaman NekoPoi tidak memuat iframe player yang bisa dibaca, dan server ekstraksi tidak mengirim hasil setelah 40 detik. Coba "Scrape Ulang" nanti atau buka halaman NekoPoi langsung.';
+      const timeoutMessage = `API NekoPoi tidak mengembalikan link stream dan server ekstraksi tidak mengirim hasil setelah 40 detik.${reasonSuffix} Coba "Scrape Ulang" nanti atau buka halaman NekoPoi langsung.`;
       setExtractError(timeoutMessage);
       addToast({ type: 'error', title: 'Ekstraksi Timeout', message: timeoutMessage });
     } catch (err: any) {

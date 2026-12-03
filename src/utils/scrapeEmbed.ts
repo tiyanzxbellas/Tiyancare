@@ -1,30 +1,36 @@
 /**
- * Client-side fallback scraper for NekoPoi post pages.
+ * Client-side stream resolver for NekoPoi.
  *
  * Why this exists
  * ---------------
  * The public extraction API (`name-neko-api.vercel.app`) scrapes NekoPoi from
- * *its own* server IP. NekoPoi / the embed hosts (DoodStream, Streampoi,
- * Playmogo, ...) regularly answer those datacenter IPs with `HTTP 403`, and the
- * embed hosts also change domains every few weeks. The result: every
- * extraction job fails with "Status: 403" and the player stays empty.
+ * *its own* server IP. NekoPoi / the embed hosts answer those datacenter IPs
+ * with `HTTP 403`, so every extraction job fails with "Status: 403".
  *
- * The post page itself is still publicly readable, and it already contains the
- * `<iframe>` players inside `#nk-stream-1`, `#nk-stream-2`, `#nk-stream-3`
- * (`.nk-player-frame`). Those iframes are then loaded by the *user's* browser,
- * which is exactly what the extraction API itself recommends. So instead of
- * trusting the backend result, we fetch the raw HTML through a public CORS
- * proxy, parse the player iframes ourselves, and hand them to the player.
+ * And since late 2026 the post page does **not** contain the player iframe in
+ * its static HTML anymore: the theme builds the "Streaming" tabs from NekoPoi's
+ * own JSON API. So parsing the page HTML alone finds nothing.
  *
- * Nothing here is hard-coded per host: every embed URL is read from the live
- * HTML, so when NekoPoi swaps a server/domain the next scrape simply picks up
- * the new link.
+ * The real source is:
+ *   1. `GET https://nekopoi.care/wp-json/wp/v2/posts?slug=<slug>&_fields=id`
+ *      → post id (WordPress REST, sends `Access-Control-Allow-Origin`).
+ *   2. `GET https://nekopoi.care/wp-json/<random-namespace>/post2?id=<id>`
+ *      → `{ stream: [{ link: "https://playmogo.com/e/..." }, ...] }`
+ *      The namespace key is randomized, so it is discovered from
+ *      `https://nekopoi.care/wp-json/` (`namespaces` array) and cached.
+ *   3. Those embed URLs are loaded by the *user's browser* in an iframe, which
+ *      is exactly what avoids the datacenter-IP block.
+ *
+ * Every step is tried directly first (the site allows CORS) and then through
+ * public CORS proxies, so a blocked proxy or a rotated namespace never leaves
+ * the player empty. Results are cached per page for 30 minutes; the
+ * "Scrape Ulang" button bypasses the cache.
  */
 
 export interface ScrapedStream {
   /** Absolute embed/stream URL (https when possible). */
   url: string;
-  /** Human readable label, e.g. "DoodStream 360p". */
+  /** Human readable label, e.g. "Playmogo 1". */
   label: string;
   /** Hostname of the stream provider. */
   host: string;
@@ -32,8 +38,12 @@ export interface ScrapedStream {
   quality: string | null;
 }
 
-const CACHE_KEY = 'tiyancare:embed-scrape:v1';
+const ORIGIN = 'https://nekopoi.care';
+const CACHE_KEY = 'tiyancare:embed-scrape:v2';
+const NS_CACHE_KEY = 'tiyancare:nekopoi-api-ns:v1';
 const CACHE_TTL_MS = 30 * 60 * 1000;
+const NS_TTL_MS = 6 * 60 * 60 * 1000;
+const FETCH_TIMEOUT_MS = 12000;
 
 interface CacheEntry {
   at: number;
@@ -43,15 +53,15 @@ interface CacheEntry {
 type CacheMap = Record<string, CacheEntry>;
 
 /**
- * Hosts that are used for streaming players. Used only to *prioritise* and to
- * recognise player URLs inside the raw HTML (including escaped JSON strings).
+ * Hosts used for streaming players. Used only to prioritise and to recognise
+ * player URLs inside raw HTML — never to hard-code one provider.
  */
 const PLAYER_HOST_RE =
   /(dood|doodstream|streampoi|playmogo|streamtape|filemoon|mixdrop|voe|upstream|mp4upload|pixeldrain|hxfile|krakenfiles|embedsito|embed4me|wolfstream|guccihide|streamwish|vidhide|ok\.ru|rutube|sendvid|uqload|vidoza)/i;
 
 /** Third-party hosts that never contain the video player. */
 const NON_PLAYER_HOST_RE =
-  /(google|gstatic|doubleclick|googletagmanager|google-analytics|facebook|fbcdn|twitter|x\.com|instagram|discord|disqus|comentario|gravatar|cloudflareinsights|cloudflare|wp\.com|wordpress|w\.org|schema\.org|jquery|jsdelivr|unpkg|cdnjs|adsterra|popads|popcash|propellerads|onclickads|juicypop|histats|yandex|bing|pinterest|tiktok|telegram|whatsapp|ouo\.io|linkpoi|nekopoi\.care\/wp-content)/i;
+  /(google|gstatic|doubleclick|googletagmanager|google-analytics|facebook|fbcdn|twitter|x\.com|instagram|discord|disqus|comentario|gravatar|cloudflareinsights|cloudflare|wp\.com|wordpress|w\.org|schema\.org|jquery|jsdelivr|unpkg|cdnjs|adsterra|popads|popcash|propellerads|onclickads|juicypop|histats|yandex|bing|pinterest|tiktok|telegram|whatsapp|ouo\.io|linkpoi|nekopoi\.care\/wp-content|chatango)/i;
 
 interface ProxyBuilder {
   name: string;
@@ -60,7 +70,7 @@ interface ProxyBuilder {
 
 /**
  * Public CORS proxies, tried in parallel — the fastest successful one wins.
- * More than one is listed because these free services go up and down.
+ * Only used when a direct request is rejected by the browser (CORS/network).
  */
 const PROXIES: ProxyBuilder[] = [
   {
@@ -81,41 +91,62 @@ const PROXIES: ProxyBuilder[] = [
   },
 ];
 
-const FETCH_TIMEOUT_MS = 15000;
-
 /** Requests currently running, keyed by page URL. */
 const inFlight = new Map<string, Promise<ScrapedStream[]>>();
 
-function readCache(): CacheMap {
+/** Last failure reason, surfaced in the player UI for troubleshooting. */
+let lastError: string | null = null;
+
+export function getLastScrapeError(): string | null {
+  return lastError;
+}
+
+/* ------------------------------------------------------------------ cache */
+
+function readJson<T>(key: string, fallback: T): T {
   try {
-    const raw = localStorage.getItem(CACHE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as CacheMap;
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    const raw = localStorage.getItem(key);
+    if (!raw) return fallback;
+    return JSON.parse(raw) as T;
   } catch {
-    return {};
+    return fallback;
   }
+}
+
+function writeJson(key: string, value: unknown): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Private mode / quota — caching is only an optimisation.
+  }
+}
+
+function readCache(): CacheMap {
+  return readJson<CacheMap>(CACHE_KEY, {});
 }
 
 function writeCache(pageUrl: string, streams: ScrapedStream[]): void {
-  try {
-    const cache = readCache();
-    const entries = Object.entries(cache)
-      .filter(([, value]) => value && Date.now() - value.at < CACHE_TTL_MS * 4)
-      .slice(-24);
-    const next: CacheMap = Object.fromEntries(entries);
-    next[pageUrl] = { at: Date.now(), streams };
-    localStorage.setItem(CACHE_KEY, JSON.stringify(next));
-  } catch {
-    // Private mode / quota exceeded — caching is only an optimisation.
-  }
+  const cache = readCache();
+  const kept = Object.entries(cache)
+    .filter(([, value]) => value && Date.now() - value.at < CACHE_TTL_MS * 4)
+    .slice(-24);
+  const next: CacheMap = Object.fromEntries(kept);
+  next[pageUrl] = { at: Date.now(), streams };
+  writeJson(CACHE_KEY, next);
 }
 
-/** Normalise a scraped URL (protocol-relative, escaped slashes, entities). */
-function normalizeUrl(raw: string, base: string): string | null {
+function readNamespaceCache(): string | null {
+  const cached = readJson<{ ns?: string; at?: number }>(NS_CACHE_KEY, {});
+  if (cached?.ns && cached.at && Date.now() - cached.at < NS_TTL_MS) return cached.ns;
+  return null;
+}
+
+/* --------------------------------------------------------------- helpers */
+
+function normalizeUrl(raw: string | null | undefined, base: string): string | null {
   if (!raw) return null;
 
-  let value = raw
+  let value = String(raw)
     .trim()
     .replace(/&amp;/gi, '&')
     .replace(/\\\//g, '/')
@@ -123,8 +154,6 @@ function normalizeUrl(raw: string, base: string): string | null {
     .replace(/[\u0000-\u001f\s]+/g, '');
 
   if (!value) return null;
-
-  // Drop tracking/navigation values that are not real URLs.
   if (/^(javascript|data|blob|about|mailto|tel):/i.test(value)) return null;
   if (value === '#' || value.startsWith('#')) return null;
 
@@ -148,19 +177,19 @@ function hostOf(url: string): string {
   }
 }
 
-function prettyHost(host: string): string {
-  if (!host) return 'Server';
-  if (host.includes('dood')) return 'DoodStream';
-  if (host.includes('streampoi')) return 'Streampoi';
-  if (host.includes('playmogo')) return 'Playmogo';
-  if (host.includes('streamtape')) return 'StreamTape';
-  if (host.includes('pixeldrain')) return 'PixelDrain';
-  if (host.includes('mp4upload')) return 'Mp4Upload';
-  if (host.includes('filemoon')) return 'FileMoon';
-  if (host.includes('mixdrop')) return 'MixDrop';
-  if (host.includes('voe')) return 'VOE';
+function prettyHost(host: string, index = 0): string {
+  const suffix = ` ${index + 1}`;
+  if (host.includes('playmogo')) return `Playmogo${suffix}`;
+  if (host.includes('dood')) return `DoodStream${suffix}`;
+  if (host.includes('streampoi')) return `Streampoi${suffix}`;
+  if (host.includes('streamtape')) return `StreamTape${suffix}`;
+  if (host.includes('pixeldrain')) return `PixelDrain${suffix}`;
+  if (host.includes('mp4upload')) return `Mp4Upload${suffix}`;
+  if (host.includes('filemoon')) return `FileMoon${suffix}`;
+  if (host.includes('mixdrop')) return `MixDrop${suffix}`;
+  if (host.includes('voe')) return `VOE${suffix}`;
   const main = host.split('.').slice(-2, -1)[0] || host;
-  return main.charAt(0).toUpperCase() + main.slice(1);
+  return `${main.charAt(0).toUpperCase()}${main.slice(1)}${suffix}`;
 }
 
 function qualityFromText(text: string): string | null {
@@ -174,20 +203,12 @@ function looksLikePlayer(url: string): boolean {
   if (NON_PLAYER_HOST_RE.test(host) || NON_PLAYER_HOST_RE.test(url)) return false;
   if (PLAYER_HOST_RE.test(host)) return true;
 
-  // Unknown host: accept it only when the path clearly looks like a player
-  // (e.g. /e/xxxx, /embed/xxxx, /v/xxxx) and it is not an image/asset.
-  if (/\.(jpe?g|png|gif|webp|svg|css|js|woff2?|ico)(?:$|\?)/i.test(url)) return false;
   // Direct media (HLS / progressive mp4) is always playable.
   if (/\.(m3u8|mp4)(?:$|[?#])/i.test(url)) return true;
-  return /\/(?:e|v|d|embed|player|watch|stream)\//i.test(url);
-}
 
-function streamPriority(stream: ScrapedStream): number {
-  if (stream.host.includes('dood')) return 0;
-  if (stream.host.includes('streampoi')) return 1;
-  if (stream.host.includes('playmogo')) return 2;
-  if (/\.(m3u8|mp4)(?:$|\?)/i.test(stream.url)) return 3;
-  return 5;
+  // Unknown host: accept it only when the path clearly looks like a player.
+  if (/\.(jpe?g|png|gif|webp|svg|css|js|woff2?|ico)(?:$|\?)/i.test(url)) return false;
+  return /\/(?:e|v|d|embed|player|watch|stream)\//i.test(url);
 }
 
 function canonicalKey(url: string): string {
@@ -199,90 +220,39 @@ function canonicalKey(url: string): string {
   }
 }
 
-/**
- * Extract every playable stream from a NekoPoi post page.
- * Exported for tests / debugging.
- */
-export function parseStreamsFromHtml(html: string, pageUrl: string): ScrapedStream[] {
-  if (!html || html.length < 100) return [];
-
-  const collected: ScrapedStream[] = [];
-  const seen = new Set<string>();
-
-  const push = (rawUrl: string | null | undefined, labelHint: string) => {
-    if (!rawUrl) return;
-    const url = normalizeUrl(rawUrl, pageUrl);
-    if (!url) return;
-    if (!looksLikePlayer(url)) return;
-
-    const key = canonicalKey(url);
-    if (seen.has(key)) return;
-    seen.add(key);
-
-    const host = hostOf(url);
-    const quality = qualityFromText(labelHint) || qualityFromText(url) || null;
-    const label = quality ? `${prettyHost(host)} ${quality}` : prettyHost(host);
-
-    collected.push({ url, label, host, quality });
+function makeStream(url: string, labelHint = '', index = 0): ScrapedStream {
+  const host = hostOf(url);
+  const quality = qualityFromText(labelHint) || qualityFromText(url);
+  return {
+    url,
+    host,
+    quality,
+    label: quality ? `${prettyHost(host, index)} ${quality}` : prettyHost(host, index),
   };
-
-  // 1) The authoritative markup: the streaming tabs on the post page.
-  try {
-    const doc = new DOMParser().parseFromString(html, 'text/html');
-    const selector = [
-      '#nk-stream-1 iframe',
-      '#nk-stream-2 iframe',
-      '#nk-stream-3 iframe',
-      '.nk-player-frame iframe',
-      '.nk-player iframe',
-      'iframe',
-    ].join(', ');
-
-    doc.querySelectorAll(selector).forEach((node) => {
-      const el = node as HTMLIFrameElement;
-      const src =
-        el.getAttribute('src') ||
-        el.getAttribute('data-src') ||
-        el.getAttribute('data-lazy-src') ||
-        el.getAttribute('data-original');
-      const hint = [
-        el.getAttribute('title') || '',
-        el.getAttribute('name') || '',
-        el.getAttribute('class') || '',
-        el.getAttribute('id') || '',
-        el.getAttribute('data-quality') || '',
-        el.parentElement?.textContent?.slice(0, 120) || '',
-      ].join(' ');
-      push(src, hint);
-    });
-
-    // Direct <video> / <source> playback (some posts ship an mp4/m3u8 source).
-    doc.querySelectorAll('video[src], video source[src]').forEach((node) => {
-      push(node.getAttribute('src'), 'direct video');
-    });
-  } catch {
-    // DOMParser is always available in the browser; ignore exotic failures.
-  }
-
-  // 2) Raw HTML fallback: escaped JSON (`https:\/\/host\/e\/id`) or lazy-loaded
-  //    attributes that DOMParser would not resolve. This is what keeps working
-  //    when NekoPoi changes the embed markup again.
-  const decoded = html.replace(/\\\//g, '/').replace(/&amp;/gi, '&');
-  const urlRe = /https?:\/\/[^\s"'<>\\)]+/gi;
-  const matches = decoded.match(urlRe) || [];
-  matches.forEach((match) => push(match, ''));
-
-  // 3) Protocol-relative URLs inside attributes, e.g. src="//dood.xxx/e/abc".
-  const protoRe = /(?:src|data-src|data-lazy-src|href)\s*=\s*["'](\/\/[^"']+)["']/gi;
-  let protoMatch: RegExpExecArray | null;
-  while ((protoMatch = protoRe.exec(decoded)) !== null) {
-    push(protoMatch[1], '');
-  }
-
-  return collected.sort((a, b) => streamPriority(a) - streamPriority(b));
 }
 
-async function fetchWithTimeout(url: string): Promise<string> {
+/** Post slug from a NekoPoi URL, e.g. `/some-post/` → `some-post`. */
+function slugFromPageUrl(pageUrl: string): string | null {
+  try {
+    const url = new URL(pageUrl);
+    const segments = url.pathname.split('/').filter(Boolean);
+    if (segments.length === 0) return null;
+
+    // Skip taxonomy prefixes: /category/x/, /hentai/x/, /jav/x/ ...
+    const knownPrefixes = new Set(['category', 'hentai', 'jav', 'genre', 'tag', 'page', 'author']);
+    const candidate = knownPrefixes.has(segments[0].toLowerCase()) && segments.length > 1
+      ? segments[1]
+      : segments[segments.length - 1];
+
+    return candidate || null;
+  } catch {
+    return null;
+  }
+}
+
+/* --------------------------------------------------------------- network */
+
+async function fetchText(url: string): Promise<string> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
@@ -291,29 +261,15 @@ async function fetchWithTimeout(url: string): Promise<string> {
       method: 'GET',
       signal: controller.signal,
       cache: 'no-store',
-      headers: { Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8' },
+      headers: {
+        Accept: 'application/json,text/html,application/xhtml+xml,*/*;q=0.8',
+      },
     });
 
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
-    let text = await response.text();
-    const trimmed = text.trim();
-
-    // allorigins `/get` wraps the page in `{ "contents": "<html>..." }`.
-    if (trimmed.startsWith('{')) {
-      try {
-        const parsed = JSON.parse(trimmed) as { contents?: string; status?: unknown };
-        if (typeof parsed.contents === 'string' && parsed.contents.length > 0) {
-          text = parsed.contents;
-        }
-      } catch {
-        // Not JSON after all — keep the original body.
-      }
-    }
-
-    if (text.length < 200) throw new Error('Respons kosong dari proxy CORS');
-    if (!/<(?:html|body|iframe|div)/i.test(text)) throw new Error('Bukan HTML');
-
+    const text = await response.text();
+    if (!text || text.trim().length < 2) throw new Error('Respons kosong');
     return text;
   } finally {
     clearTimeout(timer);
@@ -336,7 +292,7 @@ function firstFulfilled<T>(promises: Promise<T>[]): Promise<T> {
         () => {
           pending -= 1;
           if (pending === 0 && !settled) {
-            reject(new Error('Semua proxy CORS gagal mengambil halaman NekoPoi.'));
+            reject(new Error('Semua jalur (langsung & proxy CORS) gagal.'));
           }
         }
       );
@@ -344,28 +300,253 @@ function firstFulfilled<T>(promises: Promise<T>[]): Promise<T> {
   });
 }
 
-/** Fetch the raw post page HTML through the fastest working CORS proxy. */
-export async function fetchPageHtml(pageUrl: string, bypassProxyCache = false): Promise<string> {
+function parseJsonBody(text: string): unknown {
+  const trimmed = text.trim();
+
+  let body = trimmed;
+  // allorigins `/get` wraps everything in `{ "contents": "..." }`.
+  if (body.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(body) as { contents?: unknown };
+      if (typeof parsed.contents === 'string') body = parsed.contents.trim();
+    } catch {
+      // Not JSON — fall through and fail below.
+    }
+  }
+
+  try {
+    return JSON.parse(body);
+  } catch {
+    throw new Error('Respons bukan JSON');
+  }
+}
+
+/**
+ * GET a JSON endpoint: direct request first (NekoPoi's WordPress REST allows
+ * cross-origin), then every CORS proxy in parallel.
+ */
+async function fetchJson(url: string): Promise<unknown> {
+  try {
+    return parseJsonBody(await fetchText(url));
+  } catch {
+    // Direct request blocked (CORS / DNS / ISP) — go through proxies.
+  }
+
+  const bust = url.includes('?') ? '&' : '?';
   const attempts = PROXIES.map((proxy) => {
-    const proxyUrl = proxy.build(pageUrl);
-    // CORS proxies cache aggressively; a unique query value forces a fresh
-    // read of the NekoPoi page when the user presses "Scrape Ulang".
-    const finalUrl = bypassProxyCache
-      ? `${proxyUrl}${proxyUrl.includes('?') ? '&' : '?'}_=${Date.now()}`
-      : proxyUrl;
-    return fetchWithTimeout(finalUrl);
+    const proxyUrl = proxy.build(url);
+    const separator = proxyUrl.includes('?') ? '&' : '?';
+    return fetchText(`${proxyUrl}${separator}_=${Date.now()}${bust}source=tiyancare`).then(parseJsonBody);
   });
+
   return firstFulfilled(attempts);
 }
 
+/**
+ * The theme registers its API under a randomized namespace
+ * (`<random-key>/api`), so it is discovered from the REST index and cached.
+ */
+async function getApiNamespace(forceRefresh = false): Promise<string | null> {
+  if (!forceRefresh) {
+    const cached = readNamespaceCache();
+    if (cached) return cached;
+  }
+
+  const index = (await fetchJson(`${ORIGIN}/wp-json/`)) as { namespaces?: unknown };
+  const namespaces = Array.isArray(index?.namespaces) ? (index.namespaces as string[]) : [];
+
+  const candidate = namespaces.find(
+    (ns) => typeof ns === 'string' && /\/api$/i.test(ns) && !/^(wp|oembed|aios|wp-site-health|wp-block-editor|wp-abilities)\b/i.test(ns)
+  );
+
+  if (!candidate) return null;
+
+  writeJson(NS_CACHE_KEY, { ns: candidate, at: Date.now() });
+  return candidate;
+}
+
+/** WordPress post id for a NekoPoi post slug. */
+async function getPostId(slug: string): Promise<number | null> {
+  const data = (await fetchJson(
+    `${ORIGIN}/wp-json/wp/v2/posts?slug=${encodeURIComponent(slug)}&_fields=id`
+  )) as Array<{ id?: number }> | null;
+
+  if (Array.isArray(data) && data.length > 0 && typeof data[0]?.id === 'number') {
+    return data[0].id;
+  }
+  return null;
+}
+
+/**
+ * Ask NekoPoi's own JSON API for the current stream list of a post.
+ * This is the endpoint the site's player uses, so it always reflects the
+ * latest server/domain (playmogo, doodstream, streampoi, ...).
+ */
+async function getStreamsFromApi(pageUrl: string): Promise<ScrapedStream[]> {
+  const slug = slugFromPageUrl(pageUrl);
+  if (!slug) return [];
+
+  const postId = await getPostId(slug);
+  if (!postId) {
+    lastError = 'Post ID tidak ditemukan lewat WP REST (mungkin halaman seri, bukan episode).';
+    return [];
+  }
+
+  let namespace = await getApiNamespace();
+  if (!namespace) {
+    lastError = 'Namespace API NekoPoi tidak ditemukan di /wp-json/.';
+    return [];
+  }
+
+  let payload = (await fetchJson(
+    `${ORIGIN}/wp-json/${namespace}/post2?id=${postId}`
+  )) as { stream?: unknown; error?: string } | null;
+
+  // Cached namespace can go stale when the site rotates its key.
+  if (!payload || payload.error) {
+    namespace = await getApiNamespace(true);
+    if (!namespace) return [];
+    payload = (await fetchJson(
+      `${ORIGIN}/wp-json/${namespace}/post2?id=${postId}`
+    )) as { stream?: unknown; error?: string } | null;
+  }
+
+  if (!payload || payload.error) {
+    lastError = payload?.error ? `API NekoPoi: ${payload.error}` : 'API NekoPoi tidak mengembalikan data stream.';
+    return [];
+  }
+
+  const rawStreams = Array.isArray(payload.stream) ? payload.stream : [];
+  const result: ScrapedStream[] = [];
+  const seen = new Set<string>();
+
+  rawStreams.forEach((entry) => {
+    const rawLink =
+      typeof entry === 'string'
+        ? entry
+        : entry && typeof entry === 'object'
+        ? String((entry as { link?: unknown; url?: unknown; file?: unknown }).link
+            ?? (entry as { url?: unknown }).url
+            ?? (entry as { file?: unknown }).file
+            ?? '')
+        : '';
+
+    const url = normalizeUrl(rawLink, pageUrl);
+    if (!url) return;
+
+    const key = canonicalKey(url);
+    if (seen.has(key)) return;
+    seen.add(key);
+
+    result.push(makeStream(url, rawLink, result.length));
+  });
+
+  return result;
+}
+
+/* -------------------------------------------------------------- HTML path */
+
+/**
+ * Last-resort parser for the post page markup (older NekoPoi layouts still
+ * ship `#nk-stream-N` iframes). Exported for tests.
+ */
+export function parseStreamsFromHtml(html: string, pageUrl: string): ScrapedStream[] {
+  if (!html || html.length < 100) return [];
+
+  const collected: ScrapedStream[] = [];
+  const seen = new Set<string>();
+
+  const push = (rawUrl: string | null | undefined, labelHint: string, trusted = false) => {
+    if (!rawUrl) return;
+    const url = normalizeUrl(rawUrl, pageUrl);
+    if (!url) return;
+    if (!trusted && !looksLikePlayer(url)) return;
+
+    const key = canonicalKey(url);
+    if (seen.has(key)) return;
+    seen.add(key);
+
+    collected.push(makeStream(url, labelHint, collected.length));
+  };
+
+  try {
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+
+    // Player containers are authoritative: accept whatever they point at.
+    const trustedSelector = '#nk-stream-1 iframe, #nk-stream-2 iframe, #nk-stream-3 iframe, .nk-player-frame iframe, .nk-player iframe';
+    doc.querySelectorAll(trustedSelector).forEach((node) => {
+      const el = node as HTMLIFrameElement;
+      const src =
+        el.getAttribute('src') ||
+        el.getAttribute('data-src') ||
+        el.getAttribute('data-lazy-src') ||
+        el.getAttribute('data-original');
+      const hint = [
+        el.getAttribute('title') || '',
+        el.getAttribute('class') || '',
+        el.getAttribute('id') || '',
+        el.parentElement?.textContent?.slice(0, 120) || '',
+      ].join(' ');
+      push(src, hint, true);
+    });
+
+    // Any other iframe on the page, filtered by known player hosts.
+    doc.querySelectorAll('iframe').forEach((node) => {
+      const el = node as HTMLIFrameElement;
+      const src =
+        el.getAttribute('src') ||
+        el.getAttribute('data-src') ||
+        el.getAttribute('data-lazy-src') ||
+        el.getAttribute('data-original');
+      push(src, el.getAttribute('title') || '');
+    });
+
+    doc.querySelectorAll('video[src], video source[src]').forEach((node) => {
+      push(node.getAttribute('src'), 'direct video', true);
+    });
+  } catch {
+    // DOMParser is always available in the browser; ignore exotic failures.
+  }
+
+  // Escaped JSON / lazy attributes that DOMParser would not resolve.
+  const decoded = html.replace(/\\\//g, '/').replace(/&amp;/gi, '&');
+  (decoded.match(/https?:\/\/[^\s"'<>\\)]+/gi) || []).forEach((match) => push(match, ''));
+
+  return collected.sort((a, b) => {
+    const rank = (stream: ScrapedStream) =>
+      stream.host.includes('playmogo') ? 0 : stream.host.includes('dood') ? 1 : stream.host.includes('streampoi') ? 2 : 3;
+    return rank(a) - rank(b);
+  });
+}
+
+/** Fetch the raw post HTML through the fastest working route. */
+export async function fetchPageHtml(pageUrl: string, bypassProxyCache = false): Promise<string> {
+  try {
+    return await fetchText(pageUrl);
+  } catch {
+    // Direct page fetch blocked by CORS — use the proxies below.
+  }
+
+  const attempts = PROXIES.map((proxy) => {
+    const proxyUrl = proxy.build(pageUrl);
+    const separator = proxyUrl.includes('?') ? '&' : '?';
+    const finalUrl = bypassProxyCache ? `${proxyUrl}${separator}_=${Date.now()}` : proxyUrl;
+    return fetchText(finalUrl);
+  });
+
+  return firstFulfilled(attempts);
+}
+
+/* ------------------------------------------------------------ orchestrate */
+
 export interface ScrapeOptions {
-  /** Ignore the cached result and re-read the page (the "Scrape Ulang" flow). */
+  /** Ignore the cached result and re-read the source ("Scrape Ulang"). */
   force?: boolean;
 }
 
 /**
- * Read the live NekoPoi page and return every playable stream found.
- * Results are cached for 30 minutes per page URL.
+ * Resolve every playable stream for a NekoPoi post/page URL.
+ * Cached for 30 minutes per page; `force` bypasses the cache.
  */
 export async function scrapeEmbedStreams(
   pageUrl: string,
@@ -374,8 +555,8 @@ export async function scrapeEmbedStreams(
   const target = pageUrl.trim();
   if (!target) return [];
 
-  // The detail view can auto-scrape and the user can press "Scrape Ulang" at
-  // the same time; share one request per page instead of hammering the proxy.
+  // The detail view can auto-scrape while the user presses "Scrape Ulang":
+  // share a single request per page instead of hammering the endpoints.
   const running = inFlight.get(target);
   if (running) return running;
 
@@ -387,10 +568,35 @@ export async function scrapeEmbedStreams(
   }
 
   const request = (async () => {
-    const html = await fetchPageHtml(target, Boolean(options.force));
-    const streams = parseStreamsFromHtml(html, target);
-    if (streams.length > 0) writeCache(target, streams);
-    return streams;
+    lastError = null;
+
+    // 1) NekoPoi's own JSON API — the authoritative, JS-independent source.
+    try {
+      const apiStreams = await getStreamsFromApi(target);
+      if (apiStreams.length > 0) {
+        writeCache(target, apiStreams);
+        return apiStreams;
+      }
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : 'Gagal menghubungi API NekoPoi.';
+    }
+
+    // 2) Fallback: parse the page markup (older layouts / iframe embeds).
+    try {
+      const html = await fetchPageHtml(target, Boolean(options.force));
+      const markupStreams = parseStreamsFromHtml(html, target);
+      if (markupStreams.length > 0) {
+        writeCache(target, markupStreams);
+        return markupStreams;
+      }
+      if (!lastError) lastError = 'API NekoPoi kosong dan halaman tidak memuat iframe player.';
+    } catch (error) {
+      if (!lastError) {
+        lastError = error instanceof Error ? error.message : 'Halaman NekoPoi tidak bisa dibaca.';
+      }
+    }
+
+    return [];
   })();
 
   inFlight.set(target, request);
@@ -407,12 +613,13 @@ export function clearScrapeCache(pageUrl?: string): void {
   try {
     if (!pageUrl) {
       localStorage.removeItem(CACHE_KEY);
+      localStorage.removeItem(NS_CACHE_KEY);
       return;
     }
     const cache = readCache();
     if (cache[pageUrl]) {
       delete cache[pageUrl];
-      localStorage.setItem(CACHE_KEY, JSON.stringify(cache));
+      writeJson(CACHE_KEY, cache);
     }
   } catch {
     // ignore
