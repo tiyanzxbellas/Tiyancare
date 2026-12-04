@@ -41,6 +41,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const [iframeKey, setIframeKey] = useState<number>(0);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+  const [waitedLong, setWaitedLong] = useState<boolean>(false);
+
+  // If resolving the stream takes a while, quietly offer an icon-only retry
+  // (no copy) instead of leaving the user staring at a spinner forever.
+  useEffect(() => {
+    if (streamUrl) {
+      setWaitedLong(false);
+      return;
+    }
+    const timer = setTimeout(() => setWaitedLong(true), 10000);
+    return () => clearTimeout(timer);
+  }, [streamUrl]);
 
   // Some scraper responses still contain HTTP embed URLs. When the app is
   // served over HTTPS the browser blocks those as mixed content before the
@@ -222,7 +234,27 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   if (!streamUrl) {
     return (
       <div className="relative w-full aspect-video bg-dark-950 border border-slate-800/60 rounded-2xl flex items-center justify-center overflow-hidden">
-        <div className="w-9 h-9 rounded-full border-2 border-slate-700 border-t-brand-rose animate-spin" />
+        {poster && (
+          <img
+            src={poster}
+            alt=""
+            className="absolute inset-0 w-full h-full object-cover opacity-20 blur-sm"
+            loading="lazy"
+          />
+        )}
+        <div className="relative w-9 h-9 rounded-full border-2 border-slate-700 border-t-brand-rose animate-spin" />
+
+        {waitedLong && onExtractStream && (
+          <button
+            onClick={onExtractStream}
+            disabled={isExtracting}
+            title="Muat ulang stream"
+            aria-label="Muat ulang stream"
+            className="absolute bottom-3 right-3 p-2.5 rounded-xl bg-dark-900/80 hover:bg-brand-rose text-slate-200 hover:text-white border border-slate-700/80 backdrop-blur-md transition-colors disabled:opacity-50"
+          >
+            <RefreshCw className={`w-4 h-4 ${isExtracting ? 'animate-spin' : ''}`} />
+          </button>
+        )}
       </div>
     );
   }
