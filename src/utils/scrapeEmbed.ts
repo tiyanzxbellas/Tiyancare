@@ -43,7 +43,22 @@ const CACHE_KEY = 'tiyancare:embed-scrape:v2';
 const NS_CACHE_KEY = 'tiyancare:nekopoi-api-ns:v1';
 const CACHE_TTL_MS = 30 * 60 * 1000;
 const NS_TTL_MS = 6 * 60 * 60 * 1000;
-const FETCH_TIMEOUT_MS = 7000;
+/**
+ * Namespace NekoPoi currently publishes for its player API. Only a seed so a
+ * cold cache does not have to fetch `/wp-json/` first (that round trip can
+ * cost seconds behind a blocked ISP); when it goes stale `post2` errors and
+ * the resolver re-reads the index.
+ */
+const SEED_API_NAMESPACE =
+  'F2fLJczDN8brzwYZ10yLkHopWiajORxHM7teaUIuJK3rAYx3RNAu44AXcTM7b191lMNRuNSDMg9sswLfIHH1Mb';
+/**
+ * Direct requests to nekopoi.care either answer fast or hang until the OS
+ * gives up (some ISPs silently drop them), so keep this short: when it fails
+ * we immediately retry through the CORS proxies in parallel.
+ */
+const DIRECT_TIMEOUT_MS = 4000;
+const PROXY_TIMEOUT_MS = 6000;
+const SERVER_PROXY_TIMEOUT_MS = 7000;
 
 interface CacheEntry {
   at: number;
@@ -110,6 +125,10 @@ export function getLastScrapeDebug(): string[] {
 
 function logStep(line: string): void {
   if (debugLog.length < 16) debugLog.push(line);
+  if (typeof console !== 'undefined') {
+    // Handy when the player stays on the spinner: filter the console by [stream].
+    console.info('[stream]', line);
+  }
 }
 
 function errorText(error: unknown): string {
@@ -276,9 +295,9 @@ function slugFromPageUrl(pageUrl: string): string | null {
 
 /* --------------------------------------------------------------- network */
 
-async function fetchText(url: string): Promise<string> {
+async function fetchText(url: string, timeoutMs = DIRECT_TIMEOUT_MS): Promise<string> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const response = await fetch(url, {
@@ -345,25 +364,68 @@ function parseJsonBody(text: string): unknown {
   }
 }
 
-/**
- * GET a JSON endpoint: direct request first (NekoPoi's WordPress REST allows
- * cross-origin), then every CORS proxy in parallel.
- */
-async function fetchJson(url: string): Promise<unknown> {
-  try {
-    return parseJsonBody(await fetchText(url));
-  } catch {
-    // Direct request blocked (CORS / DNS / ISP) — go through proxies.
-  }
+/** A race that can still accept new attempts after it has been started. */
+function createRace<T>() {
+  let pending = 0;
+  let settled = false;
+  let resolvePromise: (value: T) => void = () => {};
+  let rejectPromise: (error: Error) => void = () => {};
 
-  const bust = url.includes('?') ? '&' : '?';
-  const attempts = PROXIES.map((proxy) => {
-    const proxyUrl = proxy.build(url);
-    const separator = proxyUrl.includes('?') ? '&' : '?';
-    return fetchText(`${proxyUrl}${separator}_=${Date.now()}${bust}source=tiyancare`).then(parseJsonBody);
+  const promise = new Promise<T>((resolve, reject) => {
+    resolvePromise = resolve;
+    rejectPromise = reject;
   });
 
-  return firstFulfilled(attempts);
+  const add = (attempt: Promise<T>) => {
+    pending += 1;
+    attempt.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        resolvePromise(value);
+      },
+      () => {
+        pending -= 1;
+        if (pending === 0 && !settled) {
+          settled = true;
+          rejectPromise(new Error('Semua jalur (langsung & proxy CORS) gagal.'));
+        }
+      }
+    );
+  };
+
+  return { promise, add };
+}
+
+/**
+ * GET a JSON endpoint: the direct request and the CORS proxies run together
+ * (NekoPoi's WordPress REST allows cross-origin, so the direct one usually
+ * wins), and the first valid answer is used.
+ */
+async function fetchJson(url: string): Promise<unknown> {
+  // Direct request and CORS proxies are started together (proxies after a
+  // short head start). Waiting for the direct request to fail first used to
+  // add up to 4 s to *every* step of the resolver.
+  const bust = url.includes('?') ? '&' : '?';
+  const race = createRace<unknown>();
+
+  race.add(fetchText(url).then(parseJsonBody));
+
+  const startProxies = () => {
+    PROXIES.forEach((proxy) => {
+      const proxyUrl = proxy.build(url);
+      const separator = proxyUrl.includes('?') ? '&' : '?';
+      race.add(
+        fetchText(`${proxyUrl}${separator}_=${Date.now()}${bust}source=tiyancare`, PROXY_TIMEOUT_MS).then(
+          parseJsonBody
+        )
+      );
+    });
+  };
+
+  const headStart = setTimeout(startProxies, 700);
+
+  return race.promise.finally(() => clearTimeout(headStart));
 }
 
 /**
@@ -374,8 +436,17 @@ async function getApiNamespace(forceRefresh = false): Promise<string | null> {
   if (!forceRefresh) {
     const cached = readNamespaceCache();
     if (cached) return cached;
+    // Cold cache: answer immediately with the known key and refresh it in the
+    // background so the player does not wait on `/wp-json/`.
+    void discoverApiNamespace().catch(() => {});
+    return SEED_API_NAMESPACE;
   }
 
+  return discoverApiNamespace();
+}
+
+/** Re-read `/wp-json/` and store the randomized `<key>/api` namespace. */
+async function discoverApiNamespace(): Promise<string | null> {
   const index = (await fetchJson(`${ORIGIN}/wp-json/`)) as { namespaces?: unknown };
   const namespaces = Array.isArray(index?.namespaces) ? (index.namespaces as string[]) : [];
 
@@ -526,7 +597,7 @@ async function fetchFromSiteProxy(pageUrl: string, title: string): Promise<Scrap
   const namespaceParam = cachedNamespace ? `&ns=${encodeURIComponent(cachedNamespace)}` : '';
   const endpoint = `/api/streams?url=${encodeURIComponent(pageUrl)}&title=${encodeURIComponent(title)}${namespaceParam}`;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 9000);
+  const timer = setTimeout(() => controller.abort(), SERVER_PROXY_TIMEOUT_MS);
 
   try {
     const response = await fetch(endpoint, {
@@ -584,55 +655,59 @@ async function getPostCandidates(pageUrl: string, title = ''): Promise<number[]>
     if (typeof id === 'number' && !ids.includes(id)) ids.push(id);
   };
 
-  // 1) The URL itself is a post (JAV release / single episode).
-  try {
-    const exact = await getPostIdsBySlug(slug);
-    logStep(`slug "${slug}" → ${exact.length} post`);
-    exact.forEach(add);
-    if (ids.length > 0) return ids;
-  } catch (error) {
-    logStep(`slug "${slug}" gagal: ${errorText(error)}`);
-  }
-
-  // 2) Series page: use NekoPoi's own title search (returns post ids directly).
   const queries: string[] = [];
   const cleanTitle = cleanSearchQuery(title);
   const slugWords = slug.replace(/-/g, ' ').trim();
   if (cleanTitle) queries.push(cleanTitle);
   if (slugWords && slugWords.toLowerCase() !== cleanTitle.toLowerCase()) queries.push(slugWords);
 
-  for (const query of queries) {
-    try {
-      const items = await apiSearchItems(query);
-      const posts = items.filter((item) => item.type === 'post');
-      logStep(`search "${query}" → ${items.length} hasil, ${posts.length} post`);
-      posts.slice(0, 5).forEach((item) => add(item.id));
-    } catch (error) {
-      logStep(`search "${query}" gagal: ${errorText(error)}`);
-    }
-    if (ids.length > 0) return ids.slice(0, 6);
+  // Slug lookup (post page) and title search (series page) answer the same
+  // question from different angles, so ask both at once instead of waiting
+  // for one to fail before trying the other.
+  const [exactResult, searchResult] = await Promise.allSettled([
+    getPostIdsBySlug(slug),
+    queries[0] ? apiSearchItems(queries[0]) : Promise.resolve([]),
+  ]);
+
+  if (exactResult.status === 'fulfilled') {
+    logStep(`slug "${slug}" → ${exactResult.value.length} post`);
+    exactResult.value.forEach(add);
+  } else {
+    logStep(`slug "${slug}" gagal: ${errorText(exactResult.reason)}`);
   }
 
-  // 3) WordPress REST search on the slug words.
-  try {
-    const restIds = await getSeriesEpisodeIds(slug);
-    logStep(`wp search → ${restIds.length} post`);
-    restIds.forEach(add);
-    if (ids.length > 0) return ids.slice(0, 6);
-  } catch (error) {
-    logStep(`wp search gagal: ${errorText(error)}`);
+  if (searchResult.status === 'fulfilled') {
+    const posts = searchResult.value.filter((item) => item.type === 'post');
+    logStep(`search "${queries[0]}" → ${searchResult.value.length} hasil, ${posts.length} post`);
+    posts.slice(0, 4).forEach((item) => add(item.id));
+  } else if (queries[0]) {
+    logStep(`search "${queries[0]}" gagal: ${errorText(searchResult.reason)}`);
   }
 
-  // 4) Read the series page and follow its episode links.
-  try {
-    const episodeIds = await getEpisodeIdsFromSeriesPage(pageUrl);
-    logStep(`daftar episode → ${episodeIds.length} post`);
-    episodeIds.forEach(add);
-  } catch (error) {
-    logStep(`daftar episode gagal: ${errorText(error)}`);
+  if (ids.length > 0) return ids.slice(0, 5);
+
+  // Series page fallbacks, again in parallel: WP REST search and the episode
+  // list on the series page itself.
+  const [restResult, episodeResult] = await Promise.allSettled([
+    getSeriesEpisodeIds(slug),
+    getEpisodeIdsFromSeriesPage(pageUrl),
+  ]);
+
+  if (restResult.status === 'fulfilled') {
+    logStep(`wp search → ${restResult.value.length} post`);
+    restResult.value.forEach(add);
+  } else {
+    logStep(`wp search gagal: ${errorText(restResult.reason)}`);
   }
 
-  return ids.slice(0, 6);
+  if (episodeResult.status === 'fulfilled') {
+    logStep(`daftar episode → ${episodeResult.value.length} post`);
+    episodeResult.value.forEach(add);
+  } else {
+    logStep(`daftar episode gagal: ${errorText(episodeResult.reason)}`);
+  }
+
+  return ids.slice(0, 5);
 }
 
 /** Ask NekoPoi's API for the stream list of one post id. */
@@ -710,10 +785,10 @@ async function getStreamsFromApi(pageUrl: string, title = ''): Promise<ScrapedSt
     return [];
   }
 
-  for (const postId of candidates) {
-    const streams = await fetchStreamsForPostId(postId);
-    if (streams.length > 0) return streams;
-  }
+  // Ask for every candidate at once; `post2` answers in well under a second
+  // when the id is right, so waiting for them one by one only adds latency.
+  const streams = await firstNonEmpty(candidates.map((postId) => fetchStreamsForPostId(postId)));
+  if (streams.length > 0) return streams;
 
   if (!lastError) lastError = 'Post ditemukan, tapi API NekoPoi tidak punya link stream untuk post itu.';
   return [];
@@ -806,7 +881,7 @@ export async function fetchPageHtml(pageUrl: string, bypassProxyCache = false): 
     const proxyUrl = proxy.build(pageUrl);
     const separator = proxyUrl.includes('?') ? '&' : '?';
     const finalUrl = bypassProxyCache ? `${proxyUrl}${separator}_=${Date.now()}` : proxyUrl;
-    return fetchText(finalUrl);
+    return fetchText(finalUrl, PROXY_TIMEOUT_MS);
   });
 
   return firstFulfilled(attempts);

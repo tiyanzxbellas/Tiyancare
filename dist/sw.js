@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'v5';
+const CACHE_VERSION = 'v6';
 const CORE_CACHE = `nekostream-core-${CACHE_VERSION}`;
 const IMAGE_CACHE = `nekostream-images-${CACHE_VERSION}`;
 const CORE_ASSETS = ['/', '/index.html', '/icon.svg', '/manifest.json'];
@@ -89,7 +89,10 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Same-origin static assets: stale-while-revalidate (hashed Vite bundles).
+  // Same-origin static assets: network-first. Serving a cached bundle first
+  // kept users on an old build after every deploy ("the fix isn't there yet"),
+  // so always try the network and fall back to the cache only when it fails
+  // or takes too long.
   event.respondWith(
     caches.open(CORE_CACHE).then(async (cache) => {
       const cached = await cache.match(request);
@@ -100,8 +103,11 @@ self.addEventListener('fetch', (event) => {
           }
           return response;
         })
-        .catch(() => cached);
-      return cached || network;
+        .catch(() => cached || Response.error());
+      if (!cached) return network;
+      // Slow connections: don't leave the UI waiting on a stalled request.
+      const timeout = new Promise((resolve) => setTimeout(() => resolve(cached), 2500));
+      return Promise.race([network, timeout]);
     })
   );
 });
