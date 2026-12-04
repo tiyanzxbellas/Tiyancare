@@ -377,15 +377,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           </button>
         </div>
       </div>
-
-      {!isDirectHls && (
-        <p className="px-3 sm:px-4 pb-3 text-[11px] leading-relaxed text-slate-500">
-          Player dimuat langsung dari server video (embed). Kalau layar kosong atau diblokir, tekan{' '}
-          <span className="text-slate-400 font-semibold">Scrape Ulang</span> untuk membaca link
-          terbaru, atau <span className="text-slate-400 font-semibold">Tab Baru</span> untuk membuka
-          di jendela terpisah.
-        </p>
-      )}
     </div>
   );
 };
