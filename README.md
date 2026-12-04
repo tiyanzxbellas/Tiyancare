@@ -87,7 +87,10 @@ menampilkan data live tanpa perubahan konfigurasi.
   sangat lama karena browser menahan request gambar yang lambat sebelum `error`.
 - Overlay animasi loading (shimmer + sparkle berdenyut) tampil di atas gambar dan
   otomatis hilang lewat `onLoad`, polling `img.complete`, atau *safety timeout* 10 detik.
-- Service Worker v4 tidak lagi menyimpan gambar cross-origin yang *opaque* — respons
+- Service Worker v6 menyajikan aset statis dengan **network-first** (cache hanya
+  dipakai saat jaringan gagal/lambat), supaya bundle baru langsung terpakai
+  setelah deploy dan tidak ada lagi tampilan versi lama.
+- Service Worker tidak menyimpan gambar cross-origin yang *opaque* — respons
   error 403/429 sebelumnya bisa tersimpan permanen dan membuat poster tampak rusak.
 - Placeholder gradien instan (tanpa spinner/retry delay) membuat kartu tidak terlihat
   kosong saat memuat, dan `onLoad` dicek ulang lewat `img.complete` agar gambar dari
@@ -124,13 +127,18 @@ aplikasi mengambil link video **langsung dari API NekoPoi, dari browser pengguna
    mencobanya lebih dulu, jadi tetap jalan walau browser tidak bisa menjangkau
    `nekopoi.care` sama sekali. `vercel.json` mengecualikan `/api/*` dari
    fallback SPA supaya fungsi ini tidak tertelan `index.html`.
-5. Fallback berlapis: kalau request langsung diblokir (CORS/ISP), semua request
-   diulang lewat proxy CORS publik (`allorigins`, `codetabs`, `corsproxy`);
-   kalau API JSON gagal, HTML halaman tetap diparse (`#nk-stream-N` iframe).
+5. Fallback berlapis **tanpa menunggu berurutan**: request langsung dan ketiga
+   proxy CORS publik (`allorigins`, `codetabs`, `corsproxy`) dijalankan bersama
+   (proxy diberi jeda 700 ms), lalu jawaban pertama yang valid dipakai; kandidat
+   post (slug, hasil search, WP REST, daftar episode) juga di-query paralel dan
+   `post2` dipanggil untuk semuanya sekaligus. Kalau API JSON gagal, HTML halaman
+   tetap diparse (`#nk-stream-N` iframe).
 6. Hasil disimpan di `localStorage` 30 menit per halaman. Tombol **Scrape Ulang**
-   di toolbar player memaksa pembacaan baru tanpa cache. Selama stream belum ada,
+   di toolbar player memaksa pembacaan baru tanpa cache. Pencarian stream dimulai
+   **bersamaan** dengan permintaan detail konten (bukan setelahnya), jadi video
+   dan daftar server muncul secepat jawaban `post2`. Selama stream belum ada,
    area player hanya menampilkan spinner (tanpa panel teks/tombol), dan resolver
-   mencoba ulang otomatis sekali lagi beberapa detik kemudian.
+   mencoba ulang otomatis tiap 3 detik (tombol ikon retry muncul setelah 7 detik).
 7. Job API (`/api/extract` + `/api/jobs`) tetap dipakai sebagai cadangan.
 8. Notifikasi sukses ("Link Video Ditemukan") sudah dihapus — video/daftar server
    langsung muncul tanpa toast. Hanya kegagalan yang memunculkan toast singkat.

@@ -50,7 +50,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       setWaitedLong(false);
       return;
     }
-    const timer = setTimeout(() => setWaitedLong(true), 10000);
+    const timer = setTimeout(() => setWaitedLong(true), 7000);
     return () => clearTimeout(timer);
   }, [streamUrl]);
 
