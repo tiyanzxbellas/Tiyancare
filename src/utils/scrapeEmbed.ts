@@ -295,9 +295,15 @@ function slugFromPageUrl(pageUrl: string): string | null {
 
 /* --------------------------------------------------------------- network */
 
-async function fetchText(url: string, timeoutMs = DIRECT_TIMEOUT_MS): Promise<string> {
+async function fetchText(
+  url: string,
+  timeoutMs = DIRECT_TIMEOUT_MS,
+  signal?: AbortSignal
+): Promise<string> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const forwardAbort = () => controller.abort();
+  signal?.addEventListener('abort', forwardAbort);
 
   try {
     const response = await fetch(url, {
@@ -316,6 +322,7 @@ async function fetchText(url: string, timeoutMs = DIRECT_TIMEOUT_MS): Promise<st
     return text;
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', forwardAbort);
   }
 }
 
@@ -408,24 +415,32 @@ async function fetchJson(url: string): Promise<unknown> {
   // add up to 4 s to *every* step of the resolver.
   const bust = url.includes('?') ? '&' : '?';
   const race = createRace<unknown>();
+  // Proxies that lost the race are cancelled instead of finishing in the
+  // background and competing with the player iframe for bandwidth.
+  const cancel = new AbortController();
 
-  race.add(fetchText(url).then(parseJsonBody));
+  race.add(fetchText(url, DIRECT_TIMEOUT_MS, cancel.signal).then(parseJsonBody));
 
   const startProxies = () => {
     PROXIES.forEach((proxy) => {
       const proxyUrl = proxy.build(url);
       const separator = proxyUrl.includes('?') ? '&' : '?';
       race.add(
-        fetchText(`${proxyUrl}${separator}_=${Date.now()}${bust}source=tiyancare`, PROXY_TIMEOUT_MS).then(
-          parseJsonBody
-        )
+        fetchText(
+          `${proxyUrl}${separator}_=${Date.now()}${bust}source=tiyancare`,
+          PROXY_TIMEOUT_MS,
+          cancel.signal
+        ).then(parseJsonBody)
       );
     });
   };
 
   const headStart = setTimeout(startProxies, 700);
 
-  return race.promise.finally(() => clearTimeout(headStart));
+  return race.promise.finally(() => {
+    clearTimeout(headStart);
+    cancel.abort();
+  });
 }
 
 /**
@@ -647,8 +662,30 @@ async function fetchFromSiteProxy(pageUrl: string, title: string): Promise<Scrap
   }
 }
 
-/** All post ids worth trying for a page, newest first. */
-async function getPostCandidates(pageUrl: string, title = ''): Promise<number[]> {
+/**
+ * Post id of the page itself (WordPress REST slug lookup). This is the only
+ * candidate that is guaranteed to be *this* page, so its streams win.
+ */
+async function getExactPostIds(pageUrl: string): Promise<number[]> {
+  const slug = slugFromPageUrl(pageUrl) || '';
+  if (!slug) return [];
+
+  try {
+    const ids = await getPostIdsBySlug(slug);
+    logStep(`slug \"${slug}\" → ${ids.length} post`);
+    return ids;
+  } catch (error) {
+    logStep(`slug \"${slug}\" gagal: ${errorText(error)}`);
+    return [];
+  }
+}
+
+/**
+ * Fallback candidates for pages that are not posts (series pages): the newest
+ * matching episodes. Search results are ordered by date, so these can point at
+ * a *different* episode — they are only used when the exact id has no stream.
+ */
+async function getFallbackPostIds(pageUrl: string, title = ''): Promise<number[]> {
   const slug = slugFromPageUrl(pageUrl) || '';
   const ids: number[] = [];
   const add = (id?: number) => {
@@ -661,33 +698,19 @@ async function getPostCandidates(pageUrl: string, title = ''): Promise<number[]>
   if (cleanTitle) queries.push(cleanTitle);
   if (slugWords && slugWords.toLowerCase() !== cleanTitle.toLowerCase()) queries.push(slugWords);
 
-  // Slug lookup (post page) and title search (series page) answer the same
-  // question from different angles, so ask both at once instead of waiting
-  // for one to fail before trying the other.
-  const [exactResult, searchResult] = await Promise.allSettled([
-    getPostIdsBySlug(slug),
-    queries[0] ? apiSearchItems(queries[0]) : Promise.resolve([]),
-  ]);
-
-  if (exactResult.status === 'fulfilled') {
-    logStep(`slug "${slug}" → ${exactResult.value.length} post`);
-    exactResult.value.forEach(add);
-  } else {
-    logStep(`slug "${slug}" gagal: ${errorText(exactResult.reason)}`);
+  for (const query of queries) {
+    try {
+      const items = await apiSearchItems(query);
+      const posts = items.filter((item) => item.type === 'post');
+      logStep(`search \"${query}\" → ${items.length} hasil, ${posts.length} post`);
+      posts.slice(0, 4).forEach((item) => add(item.id));
+    } catch (error) {
+      logStep(`search \"${query}\" gagal: ${errorText(error)}`);
+    }
+    if (ids.length > 0) return ids.slice(0, 4);
   }
 
-  if (searchResult.status === 'fulfilled') {
-    const posts = searchResult.value.filter((item) => item.type === 'post');
-    logStep(`search "${queries[0]}" → ${searchResult.value.length} hasil, ${posts.length} post`);
-    posts.slice(0, 4).forEach((item) => add(item.id));
-  } else if (queries[0]) {
-    logStep(`search "${queries[0]}" gagal: ${errorText(searchResult.reason)}`);
-  }
-
-  if (ids.length > 0) return ids.slice(0, 5);
-
-  // Series page fallbacks, again in parallel: WP REST search and the episode
-  // list on the series page itself.
+  // WordPress REST search and the series page's own episode list, in parallel.
   const [restResult, episodeResult] = await Promise.allSettled([
     getSeriesEpisodeIds(slug),
     getEpisodeIdsFromSeriesPage(pageUrl),
@@ -707,7 +730,7 @@ async function getPostCandidates(pageUrl: string, title = ''): Promise<number[]>
     logStep(`daftar episode gagal: ${errorText(episodeResult.reason)}`);
   }
 
-  return ids.slice(0, 5);
+  return ids.slice(0, 4);
 }
 
 /** Ask NekoPoi's API for the stream list of one post id. */
@@ -723,10 +746,16 @@ async function fetchStreamsForPostId(postId: number): Promise<ScrapedStream[]> {
       | { stream?: unknown; error?: string }
       | null;
 
+  const streamCount = (value: typeof payload) =>
+    value && Array.isArray(value.stream) ? value.stream.length : 0;
+
   let payload = await request(namespace);
 
-  // The cached namespace can go stale when the site rotates its key.
-  if (!payload || payload.error) {
+  // The cached (or seeded) namespace can go stale when the site rotates its
+  // key. A rotated key does not always answer with an error — it can also
+  // return an empty stream list, which used to leave the player empty forever
+  // even though the post had servers. Re-read the key and ask once more.
+  if (!payload || payload.error || streamCount(payload) === 0) {
     namespace = await getApiNamespace(true);
     if (!namespace) return [];
     payload = await request(namespace);
@@ -777,20 +806,30 @@ async function fetchStreamsForPostId(postId: number): Promise<ScrapedStream[]> {
  * latest server/domain (playmogo, doodstream, streampoi, ...).
  */
 async function getStreamsFromApi(pageUrl: string, title = ''): Promise<ScrapedStream[]> {
-  const candidates = await getPostCandidates(pageUrl, title);
+  // The fallback lookup starts immediately (so it costs no extra time when it
+  // is needed) but its result is only used if this page has no stream of its
+  // own — otherwise a series would play the newest episode instead of the one
+  // that was opened.
+  const fallback = getFallbackPostIds(pageUrl, title).catch(() => [] as number[]);
 
-  if (candidates.length === 0) {
-    lastError =
-      'Tidak ada post/episode yang cocok dari slug maupun judul. Halaman mungkin belum punya episode.';
-    return [];
+  const exactIds = await getExactPostIds(pageUrl);
+  if (exactIds.length > 0) {
+    const streams = await firstNonEmpty(exactIds.map((postId) => fetchStreamsForPostId(postId)));
+    if (streams.length > 0) return streams;
   }
 
-  // Ask for every candidate at once; `post2` answers in well under a second
-  // when the id is right, so waiting for them one by one only adds latency.
-  const streams = await firstNonEmpty(candidates.map((postId) => fetchStreamsForPostId(postId)));
-  if (streams.length > 0) return streams;
+  const fallbackIds = await fallback;
+  if (fallbackIds.length > 0) {
+    const streams = await firstNonEmpty(fallbackIds.map((postId) => fetchStreamsForPostId(postId)));
+    if (streams.length > 0) return streams;
+  }
 
-  if (!lastError) lastError = 'Post ditemukan, tapi API NekoPoi tidak punya link stream untuk post itu.';
+  if (exactIds.length === 0 && fallbackIds.length === 0) {
+    lastError =
+      'Tidak ada post/episode yang cocok dari slug maupun judul. Halaman mungkin belum punya episode.';
+  } else if (!lastError) {
+    lastError = 'Post ditemukan, tapi API NekoPoi tidak punya link stream untuk post itu.';
+  }
   return [];
 }
 

@@ -127,20 +127,26 @@ aplikasi mengambil link video **langsung dari API NekoPoi, dari browser pengguna
    mencobanya lebih dulu, jadi tetap jalan walau browser tidak bisa menjangkau
    `nekopoi.care` sama sekali. `vercel.json` mengecualikan `/api/*` dari
    fallback SPA supaya fungsi ini tidak tertelan `index.html`.
-5. Fallback berlapis **tanpa menunggu berurutan**: request langsung dan ketiga
+5. Prioritas **post id halaman itu sendiri**: hasil pencarian diurutkan menurut
+   tanggal, jadi kalau dipakai duluan bisa memutar episode lain atau server yang
+   lebih sedikit. ID dari slug selalu dipakai lebih dulu; pencarian hanya jadi
+   cadangan untuk halaman seri. Kalau namespace API ternyata sudah dirotasi
+   (`post2` menjawab dengan daftar stream kosong), namespace dibaca ulang lalu
+   `post2` dicoba sekali lagi.
+6. Fallback berlapis **tanpa menunggu berurutan**: request langsung dan ketiga
    proxy CORS publik (`allorigins`, `codetabs`, `corsproxy`) dijalankan bersama
    (proxy diberi jeda 700 ms), lalu jawaban pertama yang valid dipakai; kandidat
    post (slug, hasil search, WP REST, daftar episode) juga di-query paralel dan
    `post2` dipanggil untuk semuanya sekaligus. Kalau API JSON gagal, HTML halaman
    tetap diparse (`#nk-stream-N` iframe).
-6. Hasil disimpan di `localStorage` 30 menit per halaman. Tombol **Scrape Ulang**
+7. Hasil disimpan di `localStorage` 30 menit per halaman. Tombol **Scrape Ulang**
    di toolbar player memaksa pembacaan baru tanpa cache. Pencarian stream dimulai
    **bersamaan** dengan permintaan detail konten (bukan setelahnya), jadi video
    dan daftar server muncul secepat jawaban `post2`. Selama stream belum ada,
    area player hanya menampilkan spinner (tanpa panel teks/tombol), dan resolver
    mencoba ulang otomatis tiap 3 detik (tombol ikon retry muncul setelah 7 detik).
-7. Job API (`/api/extract` + `/api/jobs`) tetap dipakai sebagai cadangan.
-8. Notifikasi sukses ("Link Video Ditemukan") sudah dihapus — video/daftar server
+8. Job API (`/api/extract` + `/api/jobs`) tetap dipakai sebagai cadangan.
+9. Notifikasi sukses ("Link Video Ditemukan") sudah dihapus — video/daftar server
    langsung muncul tanpa toast. Hanya kegagalan yang memunculkan toast singkat.
 
 Catatan: kalau player embed tetap kosong, host video (Playmogo/DoodStream/
