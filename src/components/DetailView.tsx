@@ -24,30 +24,22 @@ import { VideoPlayer } from './VideoPlayer';
 import { cleanTitle } from '../utils/parser';
 import { scrapeEmbedStreams, getLastScrapeError, ScrapedStream } from '../utils/scrapeEmbed';
 
-/** Only real http(s) URLs count as a playable server. */
-const isPlayableLink = (url: string | null | undefined): url is string =>
-  typeof url === 'string' && /^https?:\/\//i.test(url.trim());
+/**
+ * Normalise one server link. Protocol-relative links (`//host/embed/x`) are
+ * what some API responses contain, and dropping them used to leave the player
+ * empty even though the server list was there.
+ */
+const toPlayableUrl = (raw: string | null | undefined): string | null => {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value) return null;
+  if (value.startsWith('//')) return `https:${value}`;
+  if (/^https?:\/\//i.test(value)) return value;
+  return null;
+};
 
-/** Resolve with the first non-empty link list; empty when every source is empty. */
-function firstNonEmptyLinks(sources: Promise<string[]>[]): Promise<string[]> {
-  return new Promise((resolve) => {
-    let pending = sources.length;
-    if (pending === 0) {
-      resolve([]);
-      return;
-    }
-    sources.forEach((source) => {
-      source
-        .then((links) => {
-          if (links.length > 0) resolve(links);
-          else if (--pending === 0) resolve([]);
-        })
-        .catch(() => {
-          if (--pending === 0) resolve([]);
-        });
-    });
-  });
-}
+/** Playable http(s) server links from one API response. */
+const playableLinks = (links: Array<string | null | undefined> | undefined): string[] =>
+  (links || []).map(toPlayableUrl).filter((url): url is string => Boolean(url));
 
 /** Normalise a stream URL so duplicates with http/https or trailing slashes collapse. */
 const streamKey = (url: string): string =>
@@ -116,17 +108,16 @@ export const DetailView: React.FC = () => {
    * a spinner meanwhile — no empty-state panel, no notifications.
    */
   const resolveQuietly = useCallback(
-    async (pageUrl: string, title: string, skipFirstAttempt = false) => {
+    async (pageUrl: string, title: string) => {
       // Silent background retries: the first answer can be slow or come from a
-      // flaky CORS proxy, so keep trying a few times instead of leaving the
-      // player empty until the user presses reload. Gaps are short because
-      // each attempt already races the direct request against the proxies.
-      for (let attempt = skipFirstAttempt ? 1 : 0; attempt < 5; attempt += 1) {
+      // flaky CORS proxy, so try again a couple of times instead of leaving the
+      // player empty until the user presses reload.
+      for (let attempt = 0; attempt < 3; attempt += 1) {
         const streams = await tryLiveScrape(pageUrl, attempt > 0, title).catch(
           () => [] as ScrapedStream[]
         );
         if (streams.length > 0) return streams;
-        if (attempt < 4) await new Promise((resolve) => setTimeout(resolve, 3000));
+        if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 3000));
       }
       return [] as ScrapedStream[];
     },
@@ -139,11 +130,10 @@ export const DetailView: React.FC = () => {
     setError(null);
     setExtractedLinks([]);
 
-    // Stream discovery is the slow half, so kick it off the moment the URL is
-    // known — the detail request (and the first-episode lookup for a series)
-    // then runs beside it instead of in front of it.
-    // Raw scrape (no state write): it can belong to a series whose episodes we
-    // have not picked yet, so it is only used when the URL itself is playable.
+    // The backend detail call can take seconds (and its server IP is often
+    // blocked by NekoPoi), so start resolving this page's own stream right
+    // away. It is only used when the page itself is the playable post, never
+    // for a series (that would risk playing a different episode).
     const earlyScrape = scrapeEmbedStreams(url).catch(() => [] as ScrapedStream[]);
 
     try {
@@ -151,8 +141,11 @@ export const DetailView: React.FC = () => {
       setDetail(data);
       setActiveStreamIndex(0);
 
-      // Standalone episode / post that already carries its servers.
-      if (data.streamLinks?.some(isPlayableLink)) {
+      // The page itself already carries its servers: play them immediately.
+      // No scraping happens in this case, so the video shows up as soon as the
+      // detail response arrives (this is the fast path that always worked).
+      const nativeLinks = playableLinks(data.streamLinks);
+      if (nativeLinks.length > 0) {
         addToHistory({
           title: cleanTitle(data.title) || data.title,
           link: data.url || url,
@@ -169,36 +162,44 @@ export const DetailView: React.FC = () => {
       const targetUrl = firstEp?.link || data.url || url;
       const targetTitle = firstEp?.title || data.title || '';
 
-      // Both routes are started now: the episode page's own server list and
-      // the live scrape. Whichever answers first fills the player.
-      const episodeDetail = firstEp
-        ? api
-            .getDetail(firstEp.link)
-            .then((ep) => (ep.streamLinks || []).filter(isPlayableLink))
-            .catch(() => [] as string[])
-        : Promise.resolve([] as string[]);
-
-      const episodeScrape = tryLiveScrape(targetUrl, false, targetTitle)
-        .catch(() => [] as ScrapedStream[])
-        .then((streams) => streams.map((stream) => stream.url));
-
-      const sources: Promise<string[]>[] = [episodeDetail, episodeScrape];
-      if (targetUrl === url) {
-        sources.push(earlyScrape.then((streams) => streams.map((stream) => stream.url)));
+      // Episode pages carry their own server list too — read it before doing
+      // any scraping. Only when the backend truly has no link do we resolve
+      // straight from NekoPoi's own API in the background.
+      if (firstEp) {
+        try {
+          const epData = await api.getDetail(firstEp.link);
+          const episodeLinks = playableLinks(epData.streamLinks);
+          if (episodeLinks.length > 0) {
+            setDetail((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    streamLinks: episodeLinks,
+                    downloadLinks: epData.downloadLinks || prev.downloadLinks,
+                  }
+                : prev
+            );
+            setActiveStreamIndex(0);
+            return;
+          }
+        } catch {
+          // Fall through to the live resolver.
+        }
       }
 
-      // Never block rendering the page on this: the player shows its silent
-      // loading state and swaps the video in as soon as a link lands.
-      void firstNonEmptyLinks(sources).then((links) => {
-        if (links.length > 0) {
-          setExtractedLinks((prev) => mergeStreamLinks(prev, links));
+      // No episodes: this page is the playable post, so the resolver started
+      // above is already looking for exactly the right stream.
+      if (!firstEp) {
+        const earlyStreams = await earlyScrape;
+        if (earlyStreams.length > 0) {
+          setExtractedLinks((prev) => mergeStreamLinks(prev, earlyStreams.map((stream) => stream.url)));
           setActiveStreamIndex(0);
           return;
         }
-        // Nothing playable yet (cold proxy): keep trying in the background.
-        resolveQuietly(targetUrl, targetTitle, true).catch(() => {
-          // Silent: nothing to play, the placeholder keeps spinning.
-        });
+      }
+
+      resolveQuietly(targetUrl, targetTitle).catch(() => {
+        // Silent: nothing to play, the placeholder keeps spinning.
       });
     } catch (err: any) {
       setError(err.message || 'Gagal memuat detail konten.');
@@ -220,17 +221,15 @@ export const DetailView: React.FC = () => {
   const handleSelectEpisode = async (ep: EpisodeItem) => {
     setActiveEpisode(ep);
     setLoading(true);
-    // Server list belongs to the previous episode: drop it and scrape the new
-    // one right away, in parallel with the episode detail request.
+    // Server list belongs to the previous episode: drop it and load the new one.
     setExtractedLinks([]);
-    const scrapePromise = tryLiveScrape(ep.link, false, ep.title).catch(() => [] as ScrapedStream[]);
     try {
       const epData = await api.getDetail(ep.link);
       setDetail((prev) => {
         if (!prev) return epData;
         return {
           ...prev,
-          streamLinks: epData.streamLinks || [],
+          streamLinks: playableLinks(epData.streamLinks),
           downloadLinks: epData.downloadLinks || [],
         };
       });
@@ -247,13 +246,10 @@ export const DetailView: React.FC = () => {
         message: ep.title,
       });
 
-      if (!epData.streamLinks?.some(isPlayableLink)) {
-        const scraped = await scrapePromise;
-        if (scraped.length === 0) {
-          resolveQuietly(ep.link, ep.title, true).catch(() => {
-            // Silent fallback; the extract button stays available.
-          });
-        }
+      if (playableLinks(epData.streamLinks).length === 0) {
+        resolveQuietly(ep.link, ep.title).catch(() => {
+          // Silent fallback; the extract button stays available.
+        });
       }
     } catch (err: any) {
       addToast({
@@ -364,11 +360,11 @@ export const DetailView: React.FC = () => {
   };
 
   // Combine native streams and newly extracted streams
-  const nativeStreams = (detail?.streamLinks || []).filter(isPlayableLink);
+  const nativeStreams = playableLinks(detail?.streamLinks);
   const allStreams = [
     ...nativeStreams,
     ...extractedLinks.filter(
-      (link) => isPlayableLink(link) && !nativeStreams.some((native) => streamKey(native) === streamKey(link))
+      (link) => !nativeStreams.some((native) => streamKey(native) === streamKey(link))
     ),
   ];
 
