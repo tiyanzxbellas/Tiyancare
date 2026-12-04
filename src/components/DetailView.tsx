@@ -92,10 +92,15 @@ export const DetailView: React.FC = () => {
    */
   const resolveQuietly = useCallback(
     async (pageUrl: string, title: string) => {
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        const streams = await tryLiveScrape(pageUrl, attempt > 0, title).catch(() => [] as ScrapedStream[]);
+      // Silent background retries: the first answer can be slow or come from a
+      // flaky CORS proxy, so keep trying a few times instead of leaving the
+      // player empty until the user presses reload.
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const streams = await tryLiveScrape(pageUrl, attempt > 0, title).catch(
+          () => [] as ScrapedStream[]
+        );
         if (streams.length > 0) return streams;
-        if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 6000));
+        if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 6000));
       }
       return [] as ScrapedStream[];
     },

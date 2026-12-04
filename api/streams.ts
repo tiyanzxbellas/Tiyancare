@@ -15,7 +15,10 @@
  */
 
 const ORIGIN = 'https://nekopoi.care';
-const FETCH_TIMEOUT = 9000;
+const FETCH_TIMEOUT = 7000;
+
+/** Namespace survives between warm invocations (it rarely rotates). */
+let cachedNamespace: string | null = null;
 
 type Stream = { url: string; label: string; host: string };
 type Json = Record<string, unknown>;
@@ -128,6 +131,8 @@ export default async function handler(req: any, res: any) {
   const url = new URL(req.url, 'https://localhost');
   const pageUrl = (url.searchParams.get('url') || '').trim();
   const title = (url.searchParams.get('title') || '').trim();
+  const nsParamRaw = (url.searchParams.get('ns') || '').trim();
+  const nsParam = /^[A-Za-z0-9]{8,}\/api$/i.test(nsParamRaw) ? nsParamRaw : '';
 
   if (!/^https:\/\/(www\.)?nekopoi\.care\//i.test(pageUrl)) {
     res.status(400).json({ error: 'Hanya URL nekopoi.care yang didukung.', streams: [], debug: [] });
@@ -140,11 +145,18 @@ export default async function handler(req: any, res: any) {
     const slug = slugFromUrl(pageUrl);
     debug.push(`slug: ${slug}`);
 
-    // The theme registers its API under a random namespace; discover it once.
-    const index = (await getJson(`${ORIGIN}/wp-json/`)) as { namespaces?: string[] };
-    const namespace = (index?.namespaces || []).find(
-      (ns) => /\/api$/i.test(ns) && !/^(wp|oembed|aios|wp-site-health|wp-block-editor|wp-abilities)\b/i.test(ns)
-    );
+    // The theme registers its API under a random namespace. Use the one the
+    // client already cached (avoid fetching the huge /wp-json/ index), then the
+    // module cache, and only then discover it.
+    let namespace: string | null = nsParam || cachedNamespace;
+    if (!namespace) {
+      const index = (await getJson(`${ORIGIN}/wp-json/`)) as { namespaces?: string[] };
+      namespace =
+        (index?.namespaces || []).find(
+          (ns) => /\/api$/i.test(ns) && !/^(wp|oembed|aios|wp-site-health|wp-block-editor|wp-abilities)\b/i.test(ns)
+        ) || null;
+    }
+    if (namespace) cachedNamespace = namespace;
     debug.push(`namespace: ${namespace ? 'ok' : 'tidak ada'}`);
 
     const candidates: number[] = [];

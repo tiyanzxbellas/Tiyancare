@@ -43,7 +43,7 @@ const CACHE_KEY = 'tiyancare:embed-scrape:v2';
 const NS_CACHE_KEY = 'tiyancare:nekopoi-api-ns:v1';
 const CACHE_TTL_MS = 30 * 60 * 1000;
 const NS_TTL_MS = 6 * 60 * 60 * 1000;
-const FETCH_TIMEOUT_MS = 12000;
+const FETCH_TIMEOUT_MS = 7000;
 
 interface CacheEntry {
   at: number;
@@ -487,6 +487,28 @@ async function getEpisodeIdsFromSeriesPage(pageUrl: string): Promise<number[]> {
   return ids;
 }
 
+/** Resolve as soon as any branch returns a non-empty list. */
+function firstNonEmpty(promises: Promise<ScrapedStream[]>[]): Promise<ScrapedStream[]> {
+  return new Promise((resolve) => {
+    let pending = promises.length;
+
+    promises.forEach((promise) => {
+      promise
+        .then((streams) => {
+          if (streams.length > 0) resolve(streams);
+          else {
+            pending -= 1;
+            if (pending === 0) resolve([]);
+          }
+        })
+        .catch(() => {
+          pending -= 1;
+          if (pending === 0) resolve([]);
+        });
+    });
+  });
+}
+
 interface ServerProxyStream {
   url?: string;
   label?: string;
@@ -500,9 +522,11 @@ interface ServerProxyStream {
 async function fetchFromSiteProxy(pageUrl: string, title: string): Promise<ScrapedStream[]> {
   if (typeof window === 'undefined') return [];
 
-  const endpoint = `/api/streams?url=${encodeURIComponent(pageUrl)}&title=${encodeURIComponent(title)}`;
+  const cachedNamespace = readNamespaceCache();
+  const namespaceParam = cachedNamespace ? `&ns=${encodeURIComponent(cachedNamespace)}` : '';
+  const endpoint = `/api/streams?url=${encodeURIComponent(pageUrl)}&title=${encodeURIComponent(title)}${namespaceParam}`;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 12000);
+  const timer = setTimeout(() => controller.abort(), 9000);
 
   try {
     const response = await fetch(endpoint, {
@@ -825,26 +849,21 @@ export async function scrapeEmbedStreams(
     debugLog = [];
     logStep(`halaman: ${target}`);
 
-    // 1) Same-origin serverless resolver (most reliable: no CORS, no ISP block).
-    try {
-      const serverStreams = await fetchFromSiteProxy(target, options.title || '');
-      if (serverStreams.length > 0) {
-        writeCache(target, serverStreams);
-        return serverStreams;
-      }
-    } catch {
-      // Ignore and fall through to the browser-side resolution.
-    }
+    const title = options.title || '';
 
-    // 2) NekoPoi's own JSON API — the authoritative, JS-independent source.
-    try {
-      const apiStreams = await getStreamsFromApi(target, options.title || '');
-      if (apiStreams.length > 0) {
-        writeCache(target, apiStreams);
-        return apiStreams;
-      }
-    } catch (error) {
+    // Run the serverless resolver and the in-browser resolver in parallel and
+    // take whichever answers first — this is what keeps the player from
+    // staring at a spinner for a minute when one route is slow/blocked.
+    const serverAttempt = fetchFromSiteProxy(target, title);
+    const browserAttempt = getStreamsFromApi(target, title).catch((error) => {
       lastError = error instanceof Error ? error.message : 'Gagal menghubungi API NekoPoi.';
+      return [] as ScrapedStream[];
+    });
+
+    const streams = await firstNonEmpty([serverAttempt, browserAttempt]);
+    if (streams.length > 0) {
+      writeCache(target, streams);
+      return streams;
     }
 
     // 3) Fallback: parse the page markup (older layouts / iframe embeds).
