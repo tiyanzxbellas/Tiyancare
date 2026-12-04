@@ -6,7 +6,6 @@ import {
   Star,
   Clock,
   Eye,
-  Tv,
   Share2,
   Bookmark,
   BookmarkCheck,
@@ -17,7 +16,6 @@ import {
   AlertCircle,
   FolderDown,
   Film,
-  Zap,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { api } from '../services/api';
@@ -25,12 +23,7 @@ import { DetailData, EpisodeItem, DownloadGroup } from '../types/api';
 import { ImageWithFallback } from './ImageWithFallback';
 import { VideoPlayer } from './VideoPlayer';
 import { cleanTitle } from '../utils/parser';
-import {
-  scrapeEmbedStreams,
-  getLastScrapeError,
-  getLastScrapeDebug,
-  ScrapedStream,
-} from '../utils/scrapeEmbed';
+import { scrapeEmbedStreams, getLastScrapeError, ScrapedStream } from '../utils/scrapeEmbed';
 
 /** Normalise a stream URL so duplicates with http/https or trailing slashes collapse. */
 const streamKey = (url: string): string =>
@@ -73,8 +66,6 @@ export const DetailView: React.FC = () => {
   const [synopsisExpanded, setSynopsisExpanded] = useState<boolean>(false);
   const [extracting, setExtracting] = useState<boolean>(false);
   const [extractedLinks, setExtractedLinks] = useState<string[]>([]);
-  const [extractError, setExtractError] = useState<string | null>(null);
-  const [extractDebug, setExtractDebug] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   /**
@@ -95,13 +86,28 @@ export const DetailView: React.FC = () => {
     []
   );
 
+  /**
+   * Silent background resolve: one immediate attempt plus one retry a few
+   * seconds later (the first call can hit a cold proxy). The player only shows
+   * a spinner meanwhile — no empty-state panel, no notifications.
+   */
+  const resolveQuietly = useCallback(
+    async (pageUrl: string, title: string) => {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const streams = await tryLiveScrape(pageUrl, attempt > 0, title).catch(() => [] as ScrapedStream[]);
+        if (streams.length > 0) return streams;
+        if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 6000));
+      }
+      return [] as ScrapedStream[];
+    },
+    [tryLiveScrape]
+  );
+
   // Load detail whenever activeDetailUrl changes
   const loadDetail = useCallback(async (url: string) => {
     setLoading(true);
     setError(null);
     setExtractedLinks([]);
-    setExtractError(null);
-    setExtractDebug([]);
     try {
       const data = await api.getDetail(url);
       setDetail(data);
@@ -140,26 +146,16 @@ export const DetailView: React.FC = () => {
       // page ourselves so the player is not left empty.
       if (!hasStreams) {
         const pageUrl = (data.episodes && data.episodes.length > 0 ? data.episodes[0].link : data.url) || url;
-        tryLiveScrape(pageUrl, false, data.title)
-          .then((streams) => {
-            if (streams.length > 0) {
-              addToast({
-                type: 'success',
-                title: 'Link Video Ditemukan',
-                message: `${streams.length} server dibaca langsung dari halaman NekoPoi.`,
-              });
-            }
-          })
-          .catch(() => {
-            // Silent: the user can still press the extract button.
-          });
+        resolveQuietly(pageUrl, data.title).catch(() => {
+          // Silent: nothing to play, the placeholder keeps spinning.
+        });
       }
     } catch (err: any) {
       setError(err.message || 'Gagal memuat detail konten.');
     } finally {
       setLoading(false);
     }
-  }, [addToHistory, addToast, tryLiveScrape]);
+  }, [addToHistory, addToast, resolveQuietly, tryLiveScrape]);
 
   useEffect(() => {
     if (activeDetailUrl) {
@@ -187,7 +183,6 @@ export const DetailView: React.FC = () => {
       setActiveStreamIndex(0);
       // Server list belongs to the previous episode: drop it and scrape again.
       setExtractedLinks([]);
-      setExtractError(null);
       addToHistory({
         title: cleanTitle(detail?.title || ep.title),
         link: ep.link,
@@ -222,12 +217,6 @@ export const DetailView: React.FC = () => {
     if (!targetUrl) return;
 
     setExtracting(true);
-    setExtractError(null);
-    addToast({
-      type: 'info',
-      title: 'Membaca Ulang Halaman NekoPoi...',
-      message: 'Mencari link server video terbaru langsung dari halaman sumber.',
-    });
 
     let scrapeReason: string | null = null;
 
@@ -244,29 +233,13 @@ export const DetailView: React.FC = () => {
 
       if (liveStreams.length === 0) {
         scrapeReason = getLastScrapeError();
-        setExtractDebug(getLastScrapeDebug());
       }
 
-      if (liveStreams.length > 0) {
-        setExtractDebug([]);
-        addToast({
-          type: 'success',
-          title: 'Link Video Ditemukan!',
-          message: `${liveStreams.length} server dibaca langsung dari NekoPoi (${liveStreams
-            .slice(0, 3)
-            .map((stream) => stream.label)
-            .join(', ')}).`,
-        });
-        return;
-      }
+      // Stream found: the player swaps in silently, no toast/notification.
+      if (liveStreams.length > 0) return;
 
       // 2) Nothing playable in the page markup — ask the extraction API as a
       //    second opinion (it may still work when NekoPoi/embed host allows it).
-      addToast({
-        type: 'info',
-        title: 'Scrape Langsung Kosong',
-        message: 'Mencoba server ekstraksi cadangan...',
-      });
 
       const res = await api.startExtract(targetUrl);
 
@@ -274,11 +247,6 @@ export const DetailView: React.FC = () => {
 
       if (apiEmbedLinks.length > 0) {
         setExtractedLinks((prev) => mergeStreamLinks(prev, apiEmbedLinks));
-        addToast({
-          type: 'success',
-          title: 'Ekstraksi Berhasil!',
-          message: `Ditemukan ${apiEmbedLinks.length} server streaming baru.`,
-        });
         return;
       }
 
@@ -286,7 +254,6 @@ export const DetailView: React.FC = () => {
 
       if (!res.jobId) {
         const message = `${res.message || 'Server ekstraksi tidak mengembalikan job.'} API NekoPoi juga tidak memberi link stream.${reasonSuffix}`;
-        setExtractError(message);
         addToast({ type: 'error', title: 'Ekstraksi Gagal', message });
         return;
       }
@@ -301,12 +268,6 @@ export const DetailView: React.FC = () => {
 
         if (links.length > 0) {
           setExtractedLinks((prev) => mergeStreamLinks(prev, links));
-          setExtractError(null);
-          addToast({
-            type: 'success',
-            title: 'Ekstraksi Selesai!',
-            message: 'Server stream baru siap dimainkan.',
-          });
           return;
         }
 
@@ -315,20 +276,17 @@ export const DetailView: React.FC = () => {
           const message = reason
             ? `Server scraper menolak permintaan (${reason}) dan API NekoPoi tidak mengembalikan link stream.${reasonSuffix} Coba "Scrape Ulang", atau buka halaman NekoPoi langsung (beberapa server butuh VPN).`
             : `Server scraper gagal mengekstrak video ini dan API NekoPoi tidak mengembalikan link stream.${reasonSuffix} Coba "Scrape Ulang" atau buka halaman NekoPoi langsung.`;
-          setExtractError(message);
           addToast({ type: 'error', title: 'Ekstraksi Gagal', message });
           return;
         }
       }
 
       const timeoutMessage = `API NekoPoi tidak mengembalikan link stream dan server ekstraksi tidak mengirim hasil setelah 40 detik.${reasonSuffix} Coba "Scrape Ulang" nanti atau buka halaman NekoPoi langsung.`;
-      setExtractError(timeoutMessage);
       addToast({ type: 'error', title: 'Ekstraksi Timeout', message: timeoutMessage });
     } catch (err: any) {
       const message =
         err?.message ||
         'Gagal membaca halaman NekoPoi dan tidak dapat menghubungi server ekstraksi. Periksa koneksi lalu coba lagi.';
-      setExtractError(message);
       addToast({
         type: 'error',
         title: 'Ekstraksi Gagal',
@@ -358,7 +316,9 @@ export const DetailView: React.FC = () => {
     ),
   ];
 
-  const currentStreamUrl = allStreams[activeStreamIndex] || null;
+  // Keep the player pointed at a real server even if the index went stale.
+  const safeStreamIndex = allStreams[activeStreamIndex] ? activeStreamIndex : 0;
+  const currentStreamUrl = allStreams[safeStreamIndex] || null;
   const displayTitle = cleanTitle(detail?.title || '');
   const bookmarked = isBookmarked(detail?.url || activeDetailUrl);
 
@@ -452,13 +412,10 @@ export const DetailView: React.FC = () => {
               title={displayTitle || detail.title}
               poster={detail.image}
               allStreams={allStreams}
-              activeStreamIndex={activeStreamIndex}
+              activeStreamIndex={safeStreamIndex}
               onSelectStream={(idx) => setActiveStreamIndex(idx)}
               onExtractStream={handleStartExtract}
               isExtracting={extracting}
-              extractError={extractError}
-              extractDebug={extractDebug}
-              sourceUrl={detail.url || activeDetailUrl}
             />
           </div>
 

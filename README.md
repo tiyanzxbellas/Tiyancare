@@ -128,11 +128,12 @@ aplikasi mengambil link video **langsung dari API NekoPoi, dari browser pengguna
    diulang lewat proxy CORS publik (`allorigins`, `codetabs`, `corsproxy`);
    kalau API JSON gagal, HTML halaman tetap diparse (`#nk-stream-N` iframe).
 6. Hasil disimpan di `localStorage` 30 menit per halaman. Tombol **Scrape Ulang**
-   (empty-state & toolbar player) memaksa pembacaan baru tanpa cache.
+   di toolbar player memaksa pembacaan baru tanpa cache. Selama stream belum ada,
+   area player hanya menampilkan spinner (tanpa panel teks/tombol), dan resolver
+   mencoba ulang otomatis sekali lagi beberapa detik kemudian.
 7. Job API (`/api/extract` + `/api/jobs`) tetap dipakai sebagai cadangan.
-8. Saat gagal, kotak error di player menampilkan **Detail teknis** (langkah
-   slug → search → post2 → jumlah stream), jadi penyebabnya bisa langsung
-   dibaca tanpa membuka konsol.
+8. Notifikasi sukses ("Link Video Ditemukan") sudah dihapus — video/daftar server
+   langsung muncul tanpa toast. Hanya kegagalan yang memunculkan toast singkat.
 
 Catatan: kalau player embed tetap kosong, host video (Playmogo/DoodStream/
 Streampoi) mungkin diblokir Internet Positif di jaringan Anda — gunakan tombol
