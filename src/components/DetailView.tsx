@@ -12,7 +12,6 @@ import {
   RefreshCw,
   Sparkles,
   Layers,
-  CheckCircle2,
   AlertCircle,
   FolderDown,
   Film,
@@ -614,40 +613,6 @@ export const DetailView: React.FC = () => {
                 </div>
               )}
 
-              {/* Extracted stream links log if any */}
-              {extractedLinks.length > 0 && (
-                <div className="p-4 rounded-2xl bg-brand-purple/10 border border-brand-purple/30 space-y-2">
-                  <h4 className="text-xs font-bold text-brand-purple flex items-center gap-1.5">
-                    <CheckCircle2 className="w-4 h-4" />
-                    Hasil Scrape Langsung dari Halaman NekoPoi
-                  </h4>
-                  <div className="flex flex-col gap-1.5">
-                    {extractedLinks.map((link, idx) => (
-                      <div
-                        key={idx}
-                        className="flex items-center justify-between p-2 rounded-lg bg-dark-950/80 text-xs"
-                      >
-                        <span className="truncate max-w-md text-slate-300 font-mono">{link}</span>
-                        <button
-                          onClick={() => {
-                            if (navigator.clipboard) {
-                              navigator.clipboard.writeText(link);
-                              addToast({
-                                type: 'success',
-                                title: 'Link Disalin',
-                                message: link,
-                              });
-                            }
-                          }}
-                          className="text-brand-pink hover:underline ml-2 font-medium"
-                        >
-                          Salin
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
             </div>
           </div>
         </div>
